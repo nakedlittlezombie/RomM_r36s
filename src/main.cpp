@@ -110,7 +110,6 @@ struct Config {
     std::string username;               // user auth: when set (with password) a JWT
     std::string password;               // is fetched from the server instead of `token`
     int card = 1;                       // 1 = /roms, 2 = /roms2
-    bool swap_ab = false;               // swap A/B button mapping (handheld quirk)
     std::string base1 = "/roms";
     std::string base2 = "/roms2";
 
@@ -131,7 +130,6 @@ struct Config {
             else if (k == "username") username = v;
             else if (k == "password") password = v;
             else if (k == "card") card = atoi(v.c_str());
-            else if (k == "swap_ab") swap_ab = (v == "1" || v == "true" || v == "yes");
             else if (k == "base1") base1 = v;
             else if (k == "base2") base2 = v;
         }
@@ -150,7 +148,6 @@ struct Config {
           << "username=" << username << "\n"
           << "password=" << password << "\n"
           << "card=" << card << "\n"
-          << "swap_ab=" << (swap_ab ? 1 : 0) << "\n"
           << "base1=" << base1 << "\n"
           << "base2=" << base2 << "\n";
     }
@@ -1232,6 +1229,7 @@ static void draw_progress(SDL_Renderer* r, int x, int y, int w, int h, float fra
     fill(r, fg, x + 2, y + 2, (int)((w - 4) * std::min(1.0f, std::max(0.0f, frac))), h - 4);
 }
 
+
 // ------------------------------------------------------------------ input ---
 
 struct PadState {
@@ -1292,7 +1290,7 @@ static void move_sel(int dx, int dy, int cols) {
         long np = (long)(ns / ROM_PAGE);
         if (np != a.rom_page) { a.rom_page = np; }
     } else if (a.screen == Screen::Settings) {
-        a.settings_sel = std::max(0, std::min(7, a.settings_sel + dy));
+        a.settings_sel = std::max(0, std::min(6, a.settings_sel + dy));
     } else if (a.screen == Screen::Keyboard) {
         // handled in keyboard code
     }
@@ -1591,7 +1589,6 @@ int main(int argc, char** argv) {
         inject_keys(++mframe);
         pump(e, first);
         first = false;
-        if (a.cfg.swap_ab) { bool t = e.a; e.a = e.b; e.b = t; }   // user setting: A/B swapped
 
         // global: select cancels the download; start quits (except while typing)
         if (e.select) a.cancel_download();
@@ -1643,11 +1640,9 @@ int main(int argc, char** argv) {
         case Screen::Settings: {
             if (e.dpad_up) move_sel(0, -1, 1);
             if (e.dpad_down) move_sel(0, 1, 1);
-            // left/right also flips boolean rows (4: storage card, 5: A/B
-            // swap) - works even when the physical A vs B labels confuse you
-            if ((e.dpad_left || e.dpad_right) && (a.settings_sel == 4 || a.settings_sel == 5)) {
-                if (a.settings_sel == 4) { a.cfg.card = a.cfg.card == 1 ? 2 : 1; TRACE("settings: card -> %d\n", a.cfg.card); }
-                else { a.cfg.swap_ab = !a.cfg.swap_ab; TRACE("settings: swap_ab -> %d\n", (int)a.cfg.swap_ab); }
+            // left/right also flips the storage card row
+            if ((e.dpad_left || e.dpad_right) && a.settings_sel == 4) {
+                a.cfg.card = a.cfg.card == 1 ? 2 : 1; TRACE("settings: card -> %d\n", a.cfg.card);
                 a.cfg.save();
             }
             if (e.a) {
@@ -1657,9 +1652,8 @@ int main(int argc, char** argv) {
                     case 2: a.kb_field = "password"; a.kb_value = a.cfg.password; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 3: a.kb_field = "token"; a.kb_value = a.cfg.token; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 4: a.cfg.card = a.cfg.card == 1 ? 2 : 1; a.cfg.save(); break;
-                    case 5: a.cfg.swap_ab = !a.cfg.swap_ab; a.cfg.save(); TRACE("settings: swap_ab -> %d\n", (int)a.cfg.swap_ab); break;
-                    case 6: a.hide_downloaded = false; a.search_term.clear(); a.api.invalidate_auth(); a.refresh_platforms(); break;
-                    case 7: running = false; break;
+                    case 5: a.hide_downloaded = false; a.search_term.clear(); a.api.invalidate_auth(); a.refresh_platforms(); break;
+                    case 6: running = false; break;
                 }
             }
             if (e.b) { a.cfg.save(); a.screen = Screen::Platforms; }
@@ -1815,10 +1809,26 @@ int main(int argc, char** argv) {
                     draw_text(a.ren, a.f_small, "OK", list_x + list_w - 40, y + 3, C_OK);
             }
 
-            // ---- right: detail panel (cover, name, description) ----------
+            // ---- right: detail panel (platform logo, cover, name, description) ----
             const Rom& r = a.roms[a.rom_sel];
             fill(a.ren, C_PANEL, panel_x, top, panel_w, bot - top);
             int cx = panel_x + 8, cy = top + 8, cwid = panel_w - 16, chei = 164;
+            // platform logo at the top of the panel, filling its width
+            // (aspect preserved; capped in height so the cover still fits)
+            SDL_Surface* plogo = a.get_logo(!p.fs_slug.empty() ? p.fs_slug : p.slug);
+            if (plogo && plogo->w > 0 && plogo->h > 0) {
+                const int LMAXH = 72;
+                float ls = std::min((float)cwid / plogo->w, (float)LMAXH / plogo->h);
+                int ldw = (int)(plogo->w * ls), ldh = (int)(plogo->h * ls);
+                SDL_Texture* lt = SDL_CreateTextureFromSurface(a.ren, plogo);
+                if (lt) {
+                    SDL_Rect lr{cx + (cwid - ldw) / 2, cy, ldw, ldh};
+                    SDL_RenderCopy(a.ren, lt, nullptr, &lr);
+                    SDL_DestroyTexture(lt);
+                }
+                cy += ldh + 8;
+                chei = std::max(60, bot - 160 - cy);
+            }
             SDL_Surface* cov = a.get_cover(r.id);
             if (cov) {
                 SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, cov);
@@ -1894,7 +1904,7 @@ int main(int argc, char** argv) {
         }
         case Screen::Settings: {
             draw_text(a.ren, a.f_title, "Settings", 16, 10, C_TEXT);
-            const char* labels[] = {"Server URL", "Username", "Password", "API token", "Roms storage", "Swap A/B buttons", "Reconnect", "Exit"};
+            const char* labels[] = {"Server URL", "Username", "Password", "API token", "Roms storage", "Reconnect", "Exit"};
             std::string tok = a.cfg.token;
             if (tok.size() > 14) tok = tok.substr(0, 10) + "..." + tok.substr(tok.size() - 4);
             bool user_auth = !a.cfg.username.empty() && !a.cfg.password.empty();
@@ -1904,11 +1914,10 @@ int main(int argc, char** argv) {
                 a.cfg.password.empty() ? "(empty)" : std::string(a.cfg.password.size(), '*'),
                 tok.empty() ? "(empty)" : tok,
                 std::string(a.cfg.card == 1 ? "SD1  " + a.cfg.base1 : "SD2  " + a.cfg.base2),
-                a.cfg.swap_ab ? "on - A and B are swapped" : "off (default)",
                 std::string("reload platforms (auth: ") + (user_auth ? "user login" : (a.cfg.token.empty() ? "none" : "api token")) + ")",
                 "quit app"
             };
-            for (int i = 0; i < 8; i++) {
+            for (int i = 0; i < 7; i++) {
                 int y = 46 + i * 50;
                 bool sel = i == a.settings_sel;
                 fill(a.ren, sel ? C_HI : C_PANEL, 16, y, a.W - 32, 46);
