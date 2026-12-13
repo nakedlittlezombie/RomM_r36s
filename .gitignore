@@ -1,0 +1,15 @@
+# build artifacts (regenerate with tools/build.sh after tools/fetch-sysroot.sh)
+sysroot/
+debs/
+build/
+package/
+vendor_stripped/
+
+# crash cores from qemu smoke tests
+qemu_*.core
+*.o
+*.core
+
+# local editor/tooling
+.unsloth_attachments/
+.DS_Store
