@@ -74,8 +74,13 @@ export ROMM_DEBUG=1   # log joystick enumeration + raw button/key events to the 
 cd "$APP" || { echo "$(date): cd $APP failed" >> "$LOG" 2>&1; exit 1; }
 {
   echo "=== $(date '+%Y-%m-%d %H:%M:%S') launch ==="
+  # integrity diagnostics: a truncated download shows up here
+  sz=$(wc -c < "$APP/RomMDownloader" 2>/dev/null || echo missing)
+  magic=$(head -c 4 "$APP/RomMDownloader" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  echo "binary size=$sz magic=$magic (expect 7f454c46)"
   ./RomMDownloader "$@"
-  echo "=== $(date '+%Y-%m-%d %H:%M:%S') exit code $? ==="
+  rc=$?   # capture BEFORE anything else can clobber $?
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S') exit code $rc ==="
 } >> "$LOG" 2>&1
 EOF
 chmod +x package/RomMDownloader.sh "$OUT/RomMDownloader"
