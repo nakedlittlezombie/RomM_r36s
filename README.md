@@ -49,6 +49,11 @@ SDL_TEST_SHOT=/tmp/shot.png:8 SDL_VIDEODRIVER=dummy \
   qemu-aarch64 -L sysroot package/RomMDownloader/RomMDownloader
 ```
 
+## TODO
+1. Rom uploads
+2. Better theming
+3. Save game backups
+
 ## Layout
 - `src/main.cpp` — the app (single file, SDL2 + libcurl, tiny JSON parser + zip reader)
 - `src/json.hpp`, `src/zip.hpp` — minimal JSON parser and zip extractor (zlib)

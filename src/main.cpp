@@ -105,8 +105,8 @@ static std::string lower(std::string s) { for (auto& c : s) c = tolower((unsigne
 // ---------------------------------------------------------------- config ---
 
 struct Config {
-    std::string server = "http://192.168.6.134";
-    std::string token  = "rmm_7bcca5fdbf6434ac940c4c3d7718556dd65a72b123c3b5453a16d0268c2846af";
+    std::string server;                 // set in Settings (no test values shipped)
+    std::string token;                  // set in Settings
     std::string username;               // user auth: when set (with password) a JWT
     std::string password;               // is fetched from the server instead of `token`
     int card = 1;                       // 1 = /roms, 2 = /roms2
@@ -1745,13 +1745,28 @@ int main(int argc, char** argv) {
         }
         case Screen::Roms: {
             const Platform& p = a.platforms[a.plat_sel];
-            // header
-            fill(a.ren, C_HDR, 0, 0, a.W, 42);
-            fill(a.ren, C_HI, 0, 42, a.W, 2);
-            draw_text(a.ren, a.f_title, p.name, 14, 6, C_TEXT, nullptr, 380);
+            // header: the platform logo graphic replaces the name text,
+            // same max size (252x72) it had in the side detail panel.
+            const int HH = 80;
+            fill(a.ren, C_HDR, 0, 0, a.W, HH);
+            fill(a.ren, C_HI, 0, HH, a.W, 2);
+            SDL_Surface* hlogo = a.get_logo(!p.fs_slug.empty() ? p.fs_slug : p.slug);
+            if (hlogo && hlogo->w > 0 && hlogo->h > 0) {
+                const int LW = 252, LH = 72;
+                float ls = std::min((float)LW / hlogo->w, (float)LH / hlogo->h);
+                int ldw = (int)(hlogo->w * ls), ldh = (int)(hlogo->h * ls);
+                SDL_Texture* lt = SDL_CreateTextureFromSurface(a.ren, hlogo);
+                if (lt) {
+                    SDL_Rect lr{14, (HH - ldh) / 2, ldw, ldh};
+                    SDL_RenderCopy(a.ren, lt, nullptr, &lr);
+                    SDL_DestroyTexture(lt);
+                }
+            } else {
+                draw_text(a.ren, a.f_title, p.name, 14, (HH - 30) / 2, C_TEXT, nullptr, 380);
+            }
             char pg[64];
             snprintf(pg, sizeof pg, "%d/%zu", a.rom_sel + 1, a.roms.size());
-            draw_text(a.ren, a.f_small, pg, a.W - 110, 13, C_DIM);
+            draw_text(a.ren, a.f_small, pg, a.W - 110, (HH - 17) / 2, C_DIM);
             if (a.roms.empty()) {
                 bool ld = a.loading.load();
                 draw_text_center(a.ren, a.f_body,
@@ -1759,7 +1774,7 @@ int main(int argc, char** argv) {
                                  a.W / 2, a.H / 2, ld ? C_TEXT : C_DIM);
             }
 
-            const int top = 46, bot = a.H - 30;
+            const int top = HH + 4, bot = a.H - 30;
             const int list_x = 8, list_w = 348;
             const int panel_x = list_x + list_w + 8, panel_w = a.W - panel_x - 8;
             fill(a.ren, C_HDR, 0, bot, a.W, 30);
@@ -1809,26 +1824,10 @@ int main(int argc, char** argv) {
                     draw_text(a.ren, a.f_small, "OK", list_x + list_w - 40, y + 3, C_OK);
             }
 
-            // ---- right: detail panel (platform logo, cover, name, description) ----
+            // ---- right: detail panel (cover, name, description) -----------
             const Rom& r = a.roms[a.rom_sel];
             fill(a.ren, C_PANEL, panel_x, top, panel_w, bot - top);
             int cx = panel_x + 8, cy = top + 8, cwid = panel_w - 16, chei = 164;
-            // platform logo at the top of the panel, filling its width
-            // (aspect preserved; capped in height so the cover still fits)
-            SDL_Surface* plogo = a.get_logo(!p.fs_slug.empty() ? p.fs_slug : p.slug);
-            if (plogo && plogo->w > 0 && plogo->h > 0) {
-                const int LMAXH = 72;
-                float ls = std::min((float)cwid / plogo->w, (float)LMAXH / plogo->h);
-                int ldw = (int)(plogo->w * ls), ldh = (int)(plogo->h * ls);
-                SDL_Texture* lt = SDL_CreateTextureFromSurface(a.ren, plogo);
-                if (lt) {
-                    SDL_Rect lr{cx + (cwid - ldw) / 2, cy, ldw, ldh};
-                    SDL_RenderCopy(a.ren, lt, nullptr, &lr);
-                    SDL_DestroyTexture(lt);
-                }
-                cy += ldh + 8;
-                chei = std::max(60, bot - 160 - cy);
-            }
             SDL_Surface* cov = a.get_cover(r.id);
             if (cov) {
                 SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, cov);
