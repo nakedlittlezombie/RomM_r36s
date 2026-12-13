@@ -168,6 +168,7 @@ struct Rom {
     long long size = 0;
     std::string cover_small_path;   // server-relative /assets/... path
     std::string url_cover;          // external fallback
+    std::string summary;            // game description (for the detail panel)
     bool on_server = true;
 };
 
@@ -355,7 +356,8 @@ public:
     // Retries once after re-login when the server rejects the JWT (401).
     long download_to(const std::string& url, const std::string& dest,
                      std::atomic<long long>* done, std::atomic<long long>* total,
-                     std::string* err = nullptr, long timeout_s = 0) {
+                     std::string* err = nullptr, long timeout_s = 0,
+                     std::atomic<bool>* cancel = nullptr) {
         for (int attempt = 0; attempt < 2; attempt++) {
             CURL* c = curl_easy_init();
             FILE* f = fopen(dest.c_str(), "wb");
@@ -371,13 +373,14 @@ public:
             curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
             curl_easy_setopt(c, CURLOPT_USERAGENT, "RomMDownloader/1.0");
             curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-            struct ProgCtx { std::atomic<long long>* done; std::atomic<long long>* total; } pctx{done, total};
+            struct ProgCtx { std::atomic<long long>* done; std::atomic<long long>* total; std::atomic<bool>* cancel; } pctx{done, total, cancel};
             curl_easy_setopt(c, CURLOPT_XFERINFODATA, &pctx);
             curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION,
                 +[](void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) -> int {
                     auto* pc = static_cast<ProgCtx*>(clientp);
                     if (pc->done) pc->done->store((long long)dlnow);
                     if (pc->total && dltotal > 0) pc->total->store((long long)dltotal);
+                    if (pc->cancel && pc->cancel->load()) return 1;  // select pressed: abort transfer
                     return 0;
                 });
             std::string btok = bearer();
@@ -423,23 +426,32 @@ public:
         } catch (const std::exception& e) { err = e.what(); return false; }
     }
 
+    // rom-list load progress, shown by the loading overlay
+    std::atomic<long> prog_cur{0}, prog_tot{0};
+
     bool fetch_roms(long platform_id, std::vector<Rom>& out, std::string& err) {
         out.clear();
-        long offset = 0;
+        prog_cur = 0; prog_tot = 0;
         const long page = 200;   // server caps limit somewhere >=200 (500 returns junk)
-        long total = 0;
-        do {
+        // large collections: deep-offset pages are slow on the server (10-16s
+        // each), so fetch the remaining pages in parallel — the server handles
+        // concurrent queries fine and this cuts a 3000-rom platform from ~65s
+        // to under ~10s.
+        auto make_url = [&](long off, bool with_total) {
             std::ostringstream u;
             u << server << "/api/roms?platform_ids=" << platform_id
-              << "&limit=" << page << "&offset=" << offset
-              << "&order_by=name_sort_key&order_dir=asc&with_total=true";
-            std::string body;
-            if (!get(u.str(), body, &err, 30)) return false;
+              << "&limit=" << page << "&offset=" << off
+              << "&order_by=name_sort_key&order_dir=asc"
+              << (with_total ? "&with_total=true" : "");
+            return u.str();
+        };
+        auto parse_items = [&](const std::string& body, std::vector<Rom>& dst, long& total,
+                               std::string& e) -> bool {
             mj::Value v;
-            try { v = mj::parse(body); } catch (const std::exception& e) { err = e.what(); return false; }
+            try { v = mj::parse(body); } catch (const std::exception& ex) { e = ex.what(); return false; }
             total = (long)v.get_i64("total", 0);
             const mj::Array* items = v.get_arr("items");
-            if (!items) break;
+            if (!items) return true;
             for (const auto& rv : *items) {
                 Rom r;
                 r.id = rv.get_i64("id");
@@ -450,18 +462,70 @@ public:
                 r.platform_fs_slug = rv.get_str("platform_fs_slug");
                 r.size = rv.get_i64("fs_size_bytes");
                 r.cover_small_path = rv.get_str("path_cover_small");
+                r.summary = rv.get_str("summary");
                 // strip ?ts=... query
                 auto q = r.cover_small_path.find('?');
                 if (q != std::string::npos) r.cover_small_path = r.cover_small_path.substr(0, q);
                 r.url_cover = rv.get_str("url_cover");
                 r.on_server = rv.get_bool("has_file_on_disk", true);
-                if (r.id) out.push_back(r);
+                if (r.id) dst.push_back(r);
             }
-            offset += (long)items->size();
-        } while (offset < total && offset > 0);
-        std::sort(out.begin(), out.end(), [](const Rom& a, const Rom& b) {
+            return true;
+        };
+        // first page (with_total tells us how many pages remain)
+        std::string body;
+        long total = 0;
+        if (!get(make_url(0, true), body, &err, 90)) return false;
+        std::vector<Rom> roms;
+        if (!parse_items(body, roms, total, err)) return false;
+        prog_tot = total;
+        prog_cur = (long)roms.size();
+        if (total <= (long)roms.size() || roms.empty()) {
+            out = std::move(roms);
+            std::sort(out.begin(), out.end(), [](const Rom& a, const Rom& b) {
+                return lower(a.name) < lower(b.name);
+            });
+            return true;
+        }
+        // remaining pages, 4 workers pulling offsets from a shared counter
+        const int nw = 4;
+        std::atomic<long> next_off{page};
+        std::vector<std::vector<Rom>> parts(nw);
+        std::atomic<bool> failed{false};
+        std::string first_err;
+        std::mutex err_mu;
+        std::vector<std::thread> workers;
+        for (int wi = 0; wi < nw; wi++) {
+            workers.emplace_back([&, wi]() {
+                std::vector<Rom>& local = parts[wi];
+                for (;;) {
+                    long off = next_off.fetch_add(page);
+                    if (off >= total || failed.load()) break;
+                    std::string b, e2;
+                    if (!get(make_url(off, false), b, &e2, 90)) {
+                        std::lock_guard<std::mutex> g(err_mu);
+                        if (!failed.exchange(true)) first_err = e2;
+                        break;
+                    }
+                    size_t before = local.size();
+                    long t2 = 0;
+                    if (!parse_items(b, local, t2, e2)) {
+                        std::lock_guard<std::mutex> g(err_mu);
+                        if (!failed.exchange(true)) first_err = e2;
+                        break;
+                    }
+                    prog_cur.fetch_add((long)(local.size() - before));
+                }
+            });
+        }
+        for (auto& t : workers) t.join();
+        if (failed.load()) { err = first_err.empty() ? "page fetch failed" : first_err; return false; }
+        for (auto& p : parts) roms.insert(roms.end(), p.begin(), p.end());
+        prog_cur = (long)roms.size();
+        std::sort(roms.begin(), roms.end(), [](const Rom& a, const Rom& b) {
             return lower(a.name) < lower(b.name);
         });
+        out = std::move(roms);
         return true;
     }
 };
@@ -581,6 +645,8 @@ struct App {
     std::mutex cover_mu;
     std::atomic<bool> covers_dirty{false};
     std::atomic<bool> cover_fetching{false};
+    std::vector<Rom> cover_q;      // pending cover fetches (drained by worker)
+    std::mutex cover_q_mu;
 
     // settings
     int settings_sel = 0;
@@ -665,6 +731,19 @@ struct App {
         TRACE("refresh_platforms: %d platforms, status='%s'\n", (int)platforms.size(), status_line.c_str());
         plat_sel = std::min(plat_sel, (int)platforms.size() - 1);
         if (plat_sel < 0) plat_sel = 0;
+        // test hook: ROMM_TEST_OPEN=<platform slug> jumps straight into it
+        if (const char* to = getenv("ROMM_TEST_OPEN")) {
+            for (size_t i = 0; i < platforms.size(); i++) {
+                const Platform& p = platforms[i];
+                if ((!p.slug.empty() && strcmp(p.slug.c_str(), to) == 0) ||
+                    (!p.fs_slug.empty() && strcmp(p.fs_slug.c_str(), to) == 0)) {
+                    plat_sel = (int)i;
+                    screen = Screen::Roms;
+                    refresh_roms();
+                    break;
+                }
+            }
+        }
     }
 
     void refresh_roms() {
@@ -753,12 +832,29 @@ struct App {
         covers[std::to_string(rom_id)] = s;
     }
 
+    // Queue covers to fetch. One background worker drains the queue, so
+    // requests made while it is busy are not lost (unlike an early-return).
     void preload_covers(const std::vector<Rom>& page) {
-        if (cover_fetching) return;
-        cover_fetching = true;
-        std::thread([this, page]() {
+        {
+            std::lock_guard<std::mutex> g(cover_q_mu);
             for (const auto& r : page) {
                 if (get_cover(r.id)) continue;
+                bool queued = false;
+                for (const auto& q : cover_q) if (q.id == r.id) { queued = true; break; }
+                if (!queued && cover_q.size() < 64) cover_q.push_back(r);
+            }
+        }
+        if (cover_fetching.exchange(true)) return;
+        std::thread([this]() {
+            for (;;) {
+                Rom r;
+                bool have;
+                {
+                    std::lock_guard<std::mutex> g(cover_q_mu);
+                    have = !cover_q.empty();
+                    if (have) { r = cover_q.front(); cover_q.erase(cover_q.begin()); }
+                }
+                if (!have) break;
                 std::string url;
                 std::string cache_path = join(exe_dir(), "cache/covers") + "/" + std::to_string(r.id) + ".png";
                 // disk cache first
@@ -772,7 +868,7 @@ struct App {
                 mkdirs(join(exe_dir(), "cache/covers"));
                 std::string err;
                 std::atomic<long long> cdone{0}, ctotal{0};
-                long rc = api.download_to(url, cache_path, &cdone, &ctotal, &err, 10);
+                long rc = api.download_to(url, cache_path, &cdone, &ctotal, &err, 20);
                 if (rc == 200 && file_exists(cache_path) && file_size_of(cache_path) > 100) {
                     SDL_Surface* s = IMG_Load(cache_path.c_str());
                     if (s) cache_cover(r.id, s);
@@ -803,14 +899,14 @@ struct App {
         dl_thread = std::thread([this, r, base, zip]() {
             std::string err;
             std::string url = api.server + "/api/roms/download?rom_ids=" + std::to_string(r.id);
-            long rc = api.download_to(url, zip, &dl.done, &dl.total, &err, 0);
+            long rc = api.download_to(url, zip, &dl.done, &dl.total, &err, 0, &dl.cancel);
+            if (dl.cancel) { dl.phase = 0; dl.active = false; remove(zip.c_str()); return; }
             if (rc != 200) {
                 dl.error = err.empty() ? ("download failed (" + std::to_string(rc) + ")") : err;
                 dl.phase = 4; dl.active = false;
                 remove(zip.c_str());
                 return;
             }
-            if (dl.cancel) { dl.phase = 0; dl.active = false; remove(zip.c_str()); return; }
             // extract
             dl.phase = 2;
             FILE* f = fopen(zip.c_str(), "rb");
@@ -884,15 +980,20 @@ static SDL_Texture* text_tex(SDL_Renderer* r, TTF_Font* f, const std::string& s,
 }
 
 static void draw_text(SDL_Renderer* r, TTF_Font* f, const std::string& s, int x, int y,
-                      const SDL_Color& c, int* out_w = nullptr, bool clip_w = 0) {
+                      const SDL_Color& c, int* out_w = nullptr, int clip_w = 0) {
     if (s.empty() || !f) return;
-    // crude ellipsis when clip_w given
+    // ellipsis truncation when a pixel clip width is given
     std::string show = s;
     if (clip_w > 0) {
         int w = 0;
-        while (TTF_SizeUTF8(f, show.c_str(), &w, nullptr) == 0 && w > clip_w && show.size() > 1)
-            show.erase(show.size() - 2);
-        if (show.size() < s.size()) show += "...";
+        if (TTF_SizeUTF8(f, show.c_str(), &w, nullptr) == 0 && w > clip_w) {
+            while (show.size() > 1) {
+                show.erase(show.size() - 1);
+                std::string trial = show + "...";
+                if (TTF_SizeUTF8(f, trial.c_str(), &w, nullptr) != 0) { show = trial; break; }
+                if (w <= clip_w) { show = trial; break; }
+            }
+        }
     }
     SDL_Texture* t = text_tex(r, f, show, c);
     if (!t) return;
@@ -931,6 +1032,23 @@ struct InputEdge {
 static const int ROM_COLS = 5, ROM_ROWS = 2;
 static const int ROM_PAGE = ROM_COLS * ROM_ROWS;
 static const int PLAT_COLS = 4;
+static const int LIST_ROW_H = 26;
+
+// Wrap text to roughly max_chars per line on word boundaries (for the
+// rom detail panel). Newlines/tabs are treated as spaces.
+static std::vector<std::string> wrap_text(const std::string& s, int max_chars) {
+    std::vector<std::string> out;
+    std::istringstream iss(s);
+    std::string word, line;
+    while (iss >> word) {
+        if (line.empty()) line = word;
+        else if ((int)line.size() + 1 + (int)word.size() <= max_chars) line += " " + word;
+        else { out.push_back(line); line = word; }
+        if (out.size() > 80) break;   // safety cap on huge descriptions
+    }
+    if (!line.empty()) out.push_back(line);
+    return out;
+}
 
 static void page_roms(int dir) {
     long pages = std::max(1L, (long)((g_app.roms.size() + ROM_PAGE - 1) / ROM_PAGE));
@@ -1004,6 +1122,26 @@ int main(int argc, char** argv) {
     a.refresh_platforms();
 
     SDL_GameController* pad = nullptr;
+    int dbg_keys = 0, dbg_btns = 0;
+    // Open existing joysticks at startup: some drivers never deliver
+    // CONTROLLERDEVICEADDED for devices present when the app starts, and the
+    // R36S gamepad needs the device's controller database (the launcher
+    // exports SDL_GAMECONTROLLERCONFIG_FILE) for SDL to map Start/Select etc.
+    // Prefer a joystick SDL could map; otherwise keep the first one (raw
+    // button events still arrive and get logged for diagnosis).
+    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        const char* jn = SDL_JoystickNameForIndex(i);
+        TRACE("joystick %d: '%s' is_gamecontroller=%d\n", i, jn ? jn : "?",
+              SDL_IsGameController(i) ? 1 : 0);
+        SDL_GameController* c = SDL_GameControllerOpen(i);
+        if (!c) { TRACE("  open failed: %s\n", SDL_GetError()); continue; }
+        char* mp = SDL_GameControllerMapping(c);
+        bool mapped = mp && *mp;
+        TRACE("  gamepad '%s' mapping=%s\n", SDL_GameControllerName(c), mapped ? "yes" : "EMPTY");
+        SDL_free(mp);
+        if (mapped || !pad) { if (pad) SDL_GameControllerClose(pad); pad = c; }
+        else SDL_GameControllerClose(c);
+    }
     // headless key injection for testing: SDL_TEST_KEYS="a@8,down@12,a@40"
     static std::vector<std::pair<int, SDL_Keycode>> tkeys;
     auto inject_keys = [&](int frame) {
@@ -1028,6 +1166,8 @@ int main(int argc, char** argv) {
                     else if (b == "down") k = SDLK_DOWN;
                     else if (b == "left") k = SDLK_LEFT;
                     else if (b == "right") k = SDLK_RIGHT;
+                    else if (b == "start") k = SDLK_F1;
+                    else if (b == "select") k = SDLK_F2;
                     if (k != SDLK_UNKNOWN) tkeys.push_back({atoi(item.c_str() + at + 1), k});
                 }
                 pos = c + 1;
@@ -1052,7 +1192,8 @@ int main(int argc, char** argv) {
             if (ev.type == SDL_CONTROLLERDEVICEADDED && !pad) {
                 pad = SDL_GameControllerOpen(ev.cdevice.which);
             }
-            if (ev.type == SDL_CONTROLLERBUTTONDOWN || ev.type == SDL_CONTROLLERBUTTONDOWN) {
+            if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
+                if (dbg_btns++ < 60) TRACE("input: controller button %d down\n", (int)ev.cbutton.button);
                 switch (ev.cbutton.button) {
                     case SDL_CONTROLLER_BUTTON_A: e.a = true; break;
                     case SDL_CONTROLLER_BUTTON_B: e.b = true; break;
@@ -1070,6 +1211,9 @@ int main(int argc, char** argv) {
                 }
             }
             if (ev.type == SDL_KEYDOWN && !ev.key.repeat) {
+                if (dbg_keys++ < 60) TRACE("input: keydown sym=%d scancode=%d name=%s\n",
+                                           (int)ev.key.keysym.sym, (int)ev.key.keysym.scancode,
+                                           SDL_GetKeyName(ev.key.keysym.sym));
                 switch (ev.key.keysym.sym) {
                     case SDLK_UP: case SDLK_w: e.dpad_up = true; break;
                     case SDLK_DOWN: case SDLK_s: e.dpad_down = true; break;
@@ -1081,6 +1225,8 @@ int main(int argc, char** argv) {
                     case SDLK_TAB: e.y = true; break;
                     case SDLK_p: e.l = true; break;
                     case SDLK_n: e.rr = true; break;
+                    case SDLK_F1: e.start = true; break;   // also a test-hook mapping
+                    case SDLK_F2: e.select = true; break;
                     default: break;
                 }
             }
@@ -1225,8 +1371,9 @@ int main(int argc, char** argv) {
         pump(e, first);
         first = false;
 
-        // global: cancel download with select
+        // global: select cancels the download; start quits (except while typing)
         if (e.select) a.cancel_download();
+        if (e.start && a.screen != Screen::Keyboard) running = false;
 
         switch (a.screen) {
         case Screen::Platforms: {
@@ -1240,29 +1387,31 @@ int main(int argc, char** argv) {
             break;
         }
         case Screen::Roms: {
-            if (e.dpad_up) move_sel(0, -1, ROM_COLS);
-            if (e.dpad_down) move_sel(0, 1, ROM_COLS);
-            if (e.dpad_left) move_sel(-1, 0, ROM_COLS);
-            if (e.dpad_right) move_sel(1, 0, ROM_COLS);
-            if (e.l) page_roms(-1);
-            if (e.rr) page_roms(1);
-            if (e.x) { a.hide_downloaded = !a.hide_downloaded; a.apply_filter(); }
-            if (e.y && !a.roms.empty()) { // search
-                a.kb_field = "search"; a.kb_value = a.search_term;
-                kb_x = kb_y = 0;
-                a.prev_screen = Screen::Roms;
-                a.screen = Screen::Keyboard;
+            if (!a.roms.empty()) {
+                if (e.dpad_up)     a.rom_sel = std::max(0, a.rom_sel - 1);
+                if (e.dpad_down)   a.rom_sel = std::min((int)a.roms.size() - 1, a.rom_sel + 1);
+                if (e.dpad_left || e.l)   a.rom_sel = std::max(0, a.rom_sel - 10);
+                if (e.dpad_right || e.rr) a.rom_sel = std::min((int)a.roms.size() - 1, a.rom_sel + 10);
+                if (e.x) { a.hide_downloaded = !a.hide_downloaded; a.apply_filter(); }
+                if (e.y) { // search
+                    a.kb_field = "search"; a.kb_value = a.search_term;
+                    kb_x = kb_y = 0;
+                    a.prev_screen = Screen::Roms;
+                    a.screen = Screen::Keyboard;
+                }
+                if (e.a) {
+                    const Rom& r = a.roms[a.rom_sel];
+                    if (!a.is_downloaded(r)) a.start_download(r);
+                }
+                // preload cover for the selected rom (+2 ahead); deduped
+                std::vector<Rom> need;
+                for (int d = 0; d < 3; d++) {
+                    long idx = a.rom_sel + d;
+                    if (idx < (long)a.roms.size()) need.push_back(a.roms[idx]);
+                }
+                a.preload_covers(need);
             }
             if (e.b) { a.screen = Screen::Platforms; a.search_term.clear(); a.load_cancel = true; }
-            if (e.a && !a.roms.empty()) {
-                const Rom& r = a.roms[a.rom_sel];
-                if (!a.is_downloaded(r)) a.start_download(r);
-            }
-            // preload covers for visible page
-            long start = a.rom_page * ROM_PAGE;
-            std::vector<Rom> page;
-            for (long i = start; i < std::min((long)a.roms.size(), start + ROM_PAGE); i++) page.push_back(a.roms[i]);
-            a.preload_covers(page);
             break;
         }
         case Screen::Settings: {
@@ -1344,71 +1493,113 @@ int main(int argc, char** argv) {
             if (a.platforms.empty())
                 draw_text_center(a.ren, a.f_body, a.status_line.empty() ? "No platforms" : a.status_line, a.W / 2, a.H / 2, C_DIM);
             fill(a.ren, C_HDR, 0, a.H - 26, a.W, 26);
-            draw_text(a.ren, a.f_small, "A: open   X: refresh   Y: settings", 14, a.H - 21, C_DIM);
+            draw_text(a.ren, a.f_small, "A: open   X: refresh   Y: settings   Start: quit", 14, a.H - 21, C_DIM);
             break;
         }
         case Screen::Roms: {
             const Platform& p = a.platforms[a.plat_sel];
-            draw_text(a.ren, a.f_title, p.name, 16, 8, C_TEXT, nullptr, 400);
-            long pages = std::max(1L, (long)((a.roms.size() + ROM_PAGE - 1) / ROM_PAGE));
-            char pg[64]; snprintf(pg, sizeof pg, "%ld/%ld  (%zu)", a.rom_page + 1, pages, a.roms.size());
-            draw_text(a.ren, a.f_small, pg, a.W - 160, 16, C_DIM);
-            if (!a.search_term.empty())
-                draw_text(a.ren, a.f_small, "search: " + a.search_term, 300, 16, C_WARN);
+            // header
+            fill(a.ren, C_HDR, 0, 0, a.W, 42);
+            fill(a.ren, C_HI, 0, 42, a.W, 2);
+            draw_text(a.ren, a.f_title, p.name, 14, 6, C_TEXT, nullptr, 380);
+            char pg[64];
+            snprintf(pg, sizeof pg, "%d/%zu", a.rom_sel + 1, a.roms.size());
+            draw_text(a.ren, a.f_small, pg, a.W - 110, 13, C_DIM);
+
+            const int top = 46, bot = a.H - 30;
+            const int list_x = 8, list_w = 348;
+            const int panel_x = list_x + list_w + 8, panel_w = a.W - panel_x - 8;
+            fill(a.ren, C_HDR, 0, bot, a.W, 30);
 
             if (a.loading.load() && a.roms.empty()) {
-                fill(a.ren, C_BG, 0, 46, a.W, a.H - 46);
-                draw_text_center(a.ren, a.f_body, "Loading " + p.name + "...", a.W / 2, a.H / 2 - 20, C_TEXT);
-                draw_text_center(a.ren, a.f_small, "B: back", a.W / 2, a.H / 2 + 14, C_DIM);
+                fill(a.ren, C_BG, 0, top, a.W, bot - top);
+                draw_text_center(a.ren, a.f_body, "Loading " + p.name + "...", a.W / 2, a.H / 2 - 44, C_TEXT);
+                long cur = a.api.prog_cur.load(), tot = a.api.prog_tot.load();
+                if (tot > 0) {
+                    char pr[96]; snprintf(pr, sizeof pr, "%ld / %ld", cur, tot);
+                    draw_text_center(a.ren, a.f_small, pr, a.W / 2, a.H / 2 - 10, C_WARN);
+                    draw_progress(a.ren, a.W / 2 - 120, a.H / 2 + 14, 240, 14,
+                                  (float)cur / (float)tot, C_HI);
+                }
+                draw_text_center(a.ren, a.f_small, "B: back", a.W / 2, a.H / 2 + 44, C_DIM);
                 break;
             }
 
-            const int cw = (a.W - 20) / ROM_COLS;
-            const int chh = (a.H - 46 - 66) / ROM_ROWS;
-            long start = a.rom_page * ROM_PAGE;
-            for (int i = 0; i < ROM_PAGE; i++) {
-                long idx = start + i;
+            if (a.roms.empty()) {
+                draw_text_center(a.ren, a.f_body,
+                                 a.status_line.empty() ? "No roms" : a.status_line,
+                                 a.W / 2, a.H / 2, C_DIM);
+                draw_text(a.ren, a.f_small, "X: hide owned  Y: search  B: back", 12, a.H - 24, C_WARN);
+                break;
+            }
+
+            // ---- left: scrollable rom-name list --------------------------
+            const int vis = (bot - top) / LIST_ROW_H;
+            int first = a.rom_sel;
+            if (first >= vis) first -= vis / 2;
+            first = std::max(0, std::min(first, (int)a.roms.size() - vis));
+            for (int i = 0; i < vis; i++) {
+                long idx = first + i;
                 if (idx >= (long)a.roms.size()) break;
                 const Rom& r = a.roms[idx];
-                int col = i % ROM_COLS, row = i / ROM_COLS;
-                int x = 10 + col * cw + 3, y = 46 + row * chh;
+                int y = top + i * LIST_ROW_H;
                 bool sel = ((int)idx == a.rom_sel);
-                // cover cell
-                SDL_Surface* cov = a.get_cover(r.id);
-                if (cov) {
-                    SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, cov);
-                    int tw, th; SDL_QueryTexture(t, nullptr, nullptr, &tw, nullptr); SDL_QueryTexture(t, nullptr, nullptr, nullptr, &th);
-                    // fit into cell preserving aspect
-                    int bw = cw - 14, bh = chh - 40;
-                    float s = std::min((float)bw / tw, (float)bh / th);
-                    int dw = tw * s, dh = th * s;
-                    SDL_Rect cr{x + 7 + (bw - dw) / 2, y + 6 + (bh - dh) / 2, dw, dh};
-                    SDL_RenderCopy(a.ren, t, nullptr, &cr);
-                    SDL_DestroyTexture(t);
-                } else {
-                    fill(a.ren, C_PANEL, x + 7, y + 6, cw - 14, chh - 40);
-                    box(a.ren, C_DIM, x + 7, y + 6, cw - 14, chh - 40);
-                    draw_text_center(a.ren, a.f_small, "?", x + 7 + (cw - 14) / 2, y + (chh - 40) / 2, C_DIM);
+                if (sel) {
+                    fill(a.ren, C_PANEL2, list_x, y, list_w, LIST_ROW_H - 2);
+                    box(a.ren, C_HI, list_x, y, list_w, LIST_ROW_H - 2);
+                } else if (i % 2) {
+                    fill(a.ren, C_PANEL, list_x, y, list_w, LIST_ROW_H - 2);
                 }
-                if (sel) box(a.ren, C_HI, x, y, cw - 6, chh - 4);
-                // name + status
-                bool dl_ok = a.is_downloaded(r);
-                draw_text(a.ren, a.f_small, r.name, x + 6, y + chh - 32, sel ? C_TEXT : C_DIM, nullptr, cw - 30);
-                if (dl_ok) draw_text(a.ren, a.f_small, "[OK]", x + cw - 40, y + chh - 32, C_OK);
+                draw_text(a.ren, a.f_small, r.name, list_x + 8, y + 3,
+                          sel ? C_TEXT : C_DIM, nullptr, list_w - 58);
+                if (a.is_downloaded(r))
+                    draw_text(a.ren, a.f_small, "OK", list_x + list_w - 40, y + 3, C_OK);
             }
-            // footer
-            fill(a.ren, C_PANEL, 0, a.H - 58, a.W, 58);
-            if (!a.roms.empty()) {
-                const Rom& r = a.roms[a.rom_sel];
-                char info[256];
-                snprintf(info, sizeof info, "%s   %s%s", r.name.c_str(),
-                         human_size(r.size).c_str(), a.is_downloaded(r) ? "   downloaded" : "");
-                draw_text(a.ren, a.f_small, info, 12, a.H - 52, C_TEXT, nullptr, a.W - 24);
-                std::string dest = a.dest_file(r);
-                draw_text(a.ren, a.f_small, dest, 12, a.H - 32, C_DIM, nullptr, a.W - 24);
+
+            // ---- right: detail panel (cover, name, description) ----------
+            const Rom& r = a.roms[a.rom_sel];
+            fill(a.ren, C_PANEL, panel_x, top, panel_w, bot - top);
+            int cx = panel_x + 8, cy = top + 8, cwid = panel_w - 16, chei = 164;
+            SDL_Surface* cov = a.get_cover(r.id);
+            if (cov) {
+                SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, cov);
+                int tw, th;
+                SDL_QueryTexture(t, nullptr, nullptr, &tw, nullptr);
+                SDL_QueryTexture(t, nullptr, nullptr, nullptr, &th);
+                float s = std::min((float)cwid / tw, (float)chei / th);
+                int dw = (int)(tw * s), dh = (int)(th * s);
+                SDL_Rect cr{cx + (cwid - dw) / 2, cy + (chei - dh) / 2, dw, dh};
+                SDL_RenderCopy(a.ren, t, nullptr, &cr);
+                SDL_DestroyTexture(t);
+            } else {
+                fill(a.ren, C_BG, cx, cy, cwid, chei);
+                box(a.ren, C_DIM, cx, cy, cwid, chei);
+                draw_text_center(a.ren, a.f_small, "no cover", cx + cwid / 2, cy + chei / 2, C_DIM);
             }
-            draw_text(a.ren, a.f_small, "A: download  L/R: page  X: hide owned  Y: search  B: back",
-                      12, a.H - 14, C_WARN);
+            int ty = cy + chei + 6;
+            auto nm_lines = wrap_text(r.name, 22);
+            for (size_t i = 0; i < nm_lines.size() && i < 2 && ty < bot - 90; i++) {
+                draw_text(a.ren, a.f_body, nm_lines[i], cx, ty, C_TEXT, nullptr, cwid);
+                ty += 25;
+            }
+            char meta[128];
+            snprintf(meta, sizeof meta, "%s%s", human_size(r.size).c_str(),
+                     a.is_downloaded(r) ? "   downloaded" : "");
+            draw_text(a.ren, a.f_small, meta, cx, ty,
+                      a.is_downloaded(r) ? C_OK : C_DIM, nullptr, cwid);
+            ty += 20;
+            std::string desc = r.summary.empty() ? std::string("No description available.") : r.summary;
+            for (const auto& ln : wrap_text(desc, 32)) {
+                if (ty > bot - 16) break;
+                draw_text(a.ren, a.f_small, ln, cx, ty, C_DIM, nullptr, cwid);
+                ty += 18;
+            }
+
+            draw_text(a.ren, a.f_small,
+                      a.search_term.empty()
+                          ? "A: download  X: hide owned  Y: search  B: back"
+                          : ("search: " + a.search_term + "   B: back"),
+                      12, a.H - 24, C_WARN, nullptr, a.W - 24);
 
             // download overlay
             if (a.dl.phase != 0 && a.dl.phase != 3) {
@@ -1490,7 +1681,9 @@ int main(int argc, char** argv) {
             break;
         }
         }
-        if (!a.status_line.empty() && a.screen != Screen::Platforms) {
+        // (the Roms screen shows its own loading overlay, so status_line is
+        // not drawn there too — that was the doubled "Loading ..." text)
+        if (!a.status_line.empty() && a.screen != Screen::Platforms && a.screen != Screen::Roms) {
             draw_text(a.ren, a.f_small, a.status_line, a.W / 2 - 80, a.H / 2 - 8, C_WARN);
         }
         SDL_RenderPresent(a.ren);
@@ -1529,13 +1722,16 @@ int main(int argc, char** argv) {
     TRACE("cleanup: covers\n");
     if (a.dl_thread.joinable()) a.dl_thread.join();
     TRACE("cleanup: dl join\n");
+    if (a.load_thread.joinable()) a.load_thread.join();
+    TRACE("cleanup: load join\n");
     TTF_CloseFont(a.f_title); TTF_CloseFont(a.f_body); TTF_CloseFont(a.f_small);
     TRACE("cleanup: fonts\n");
     SDL_DestroyRenderer(a.ren);
     TRACE("cleanup: renderer\n");
     SDL_DestroyWindow(a.win);
     TRACE("cleanup: window\n");
-    SDL_Quit();
-    TRACE("cleanup: done\n");
-    return 0;
+    // SDL_Quit() has been observed to segfault here (e.g. under qemu-aarch64
+    // with the dummy video driver); everything is torn down already and the
+    // process is exiting, so just leave instead.
+    _exit(0);
 }

@@ -65,6 +65,12 @@ LOG="$APP/RomMDownloader.log"
 chmod +x "$APP/RomMDownloader" 2>/dev/null
 chmod +x "$0" 2>/dev/null
 export LD_LIBRARY_PATH="$APP/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# The R36S gamepad needs the device's controller database for SDL to map it;
+# without it, buttons like Start/Select may not be recognised at all.
+for db in /opt/inttools/gamecontrollerdb.txt /opt/system/Tools/PortMaster/gamecontrollerdb.txt; do
+    [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break
+done
+export ROMM_DEBUG=1   # log joystick enumeration + raw button/key events to the log
 cd "$APP" || { echo "$(date): cd $APP failed" >> "$LOG" 2>&1; exit 1; }
 {
   echo "=== $(date '+%Y-%m-%d %H:%M:%S') launch ==="
