@@ -109,6 +109,7 @@ struct Config {
     std::string username;               // user auth: when set (with password) a JWT
     std::string password;               // is fetched from the server instead of `token`
     int card = 1;                       // 1 = /roms, 2 = /roms2
+    bool swap_ab = false;               // swap A/B button mapping (handheld quirk)
     std::string base1 = "/roms";
     std::string base2 = "/roms2";
 
@@ -129,6 +130,7 @@ struct Config {
             else if (k == "username") username = v;
             else if (k == "password") password = v;
             else if (k == "card") card = atoi(v.c_str());
+            else if (k == "swap_ab") swap_ab = (v == "1" || v == "true" || v == "yes");
             else if (k == "base1") base1 = v;
             else if (k == "base2") base2 = v;
         }
@@ -147,6 +149,7 @@ struct Config {
           << "username=" << username << "\n"
           << "password=" << password << "\n"
           << "card=" << card << "\n"
+          << "swap_ab=" << (swap_ab ? 1 : 0) << "\n"
           << "base1=" << base1 << "\n"
           << "base2=" << base2 << "\n";
     }
@@ -660,6 +663,7 @@ struct App {
     std::thread load_thread;
     std::atomic<bool> loading{false};
     std::atomic<bool> load_cancel{false};
+    long pending_plat_id = -1;          // platform to load once the current load finishes
     std::atomic<bool> load_finished{false};
     std::atomic<bool> load_error{false};
     std::string load_error_msg;
@@ -757,12 +761,17 @@ struct App {
             rom_sel = 0; rom_page = 0;
             return;
         }
-        if (loading.load()) return;
+        if (loading.load()) {
+            if (loading_platform_id == p.id) return;   // same platform: let it finish
+            pending_plat_id = p.id;                    // different: start after it completes
+            return;
+        }
         if (load_thread.joinable()) load_thread.join();
         loading = true; load_cancel = false; load_finished = false; load_error = false;
         load_error_msg.clear();
         loading_platform_id = p.id; loading_platform_name = p.name;
         all_roms.clear();
+        apply_filter();          // don't show the previous platform's list while loading
         status_line = "Loading " + p.name + "...";
         load_thread = std::thread([this, p]() {
             std::string err;
@@ -790,20 +799,34 @@ struct App {
         if (!load_finished.load()) return;
         load_finished = false;
         if (load_thread.joinable()) load_thread.join();
-        if (load_error) {
+        // only show results if we are still on the platform they were loaded for
+        bool wanted = (screen == Screen::Roms) && !platforms.empty() &&
+                      plat_sel >= 0 && plat_sel < (int)platforms.size() &&
+                      platforms[plat_sel].id == loading_platform_id;
+        if (load_error && wanted) {
             std::string e;
             { std::lock_guard<std::mutex> g(load_mu); e = load_error_msg; load_error_msg.clear(); }
             status_line = "";
             error_msg = "Could not load roms for " + loading_platform_name + ":\n" + e;
             screen = Screen::Error;
-            return;
+        } else if (wanted) {
+            std::vector<Rom> roms;
+            { std::lock_guard<std::mutex> g(load_mu); roms = std::move(loaded_roms); }
+            all_roms = std::move(roms);
+            apply_filter();
+            rom_sel = 0; rom_page = 0;
+            status_line = "";
+        } else {
+            std::lock_guard<std::mutex> g(load_mu);
+            loaded_roms.clear(); load_error_msg.clear();
         }
-        std::vector<Rom> roms;
-        { std::lock_guard<std::mutex> g(load_mu); roms = std::move(loaded_roms); loaded_roms.clear(); }
-        all_roms = std::move(roms);
-        apply_filter();
-        rom_sel = 0; rom_page = 0;
-        status_line = "";
+        // a platform opened while this load was running: load it now
+        if (pending_plat_id >= 0) {
+            long want = pending_plat_id; pending_plat_id = -1;
+            for (int i = 0; i < (int)platforms.size(); i++)
+                if (platforms[i].id == want) { plat_sel = i; break; }
+            refresh_roms();
+        }
     }
 
     void apply_filter() {
@@ -1075,7 +1098,7 @@ static void move_sel(int dx, int dy, int cols) {
         long np = (long)(ns / ROM_PAGE);
         if (np != a.rom_page) { a.rom_page = np; }
     } else if (a.screen == Screen::Settings) {
-        a.settings_sel = std::max(0, std::min(6, a.settings_sel + dy));
+        a.settings_sel = std::max(0, std::min(7, a.settings_sel + dy));
     } else if (a.screen == Screen::Keyboard) {
         // handled in keyboard code
     }
@@ -1370,6 +1393,7 @@ int main(int argc, char** argv) {
         inject_keys(++mframe);
         pump(e, first);
         first = false;
+        if (a.cfg.swap_ab) { bool t = e.a; e.a = e.b; e.b = t; }   // user setting: A/B swapped
 
         // global: select cancels the download; start quits (except while typing)
         if (e.select) a.cancel_download();
@@ -1387,6 +1411,10 @@ int main(int argc, char** argv) {
             break;
         }
         case Screen::Roms: {
+            // A/B dismiss a finished/errored download dialog instead of acting
+            if ((a.dl.phase == 3 || a.dl.phase == 4) && (e.a || e.b)) {
+                a.dl.phase = 0; e.a = e.b = false;
+            }
             if (!a.roms.empty()) {
                 if (e.dpad_up)     a.rom_sel = std::max(0, a.rom_sel - 1);
                 if (e.dpad_down)   a.rom_sel = std::min((int)a.roms.size() - 1, a.rom_sel + 1);
@@ -1424,8 +1452,9 @@ int main(int argc, char** argv) {
                     case 2: a.kb_field = "password"; a.kb_value = a.cfg.password; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 3: a.kb_field = "token"; a.kb_value = a.cfg.token; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 4: a.cfg.card = a.cfg.card == 1 ? 2 : 1; a.cfg.save(); break;
-                    case 5: a.hide_downloaded = false; a.search_term.clear(); a.api.invalidate_auth(); a.refresh_platforms(); break;
-                    case 6: running = false; break;
+                    case 5: a.cfg.swap_ab = !a.cfg.swap_ab; a.cfg.save(); break;
+                    case 6: a.hide_downloaded = false; a.search_term.clear(); a.api.invalidate_auth(); a.refresh_platforms(); break;
+                    case 7: running = false; break;
                 }
             }
             if (e.b) { a.cfg.save(); a.screen = Screen::Platforms; }
@@ -1443,6 +1472,15 @@ int main(int argc, char** argv) {
 
         a.finish_rom_load();
 
+        // auto-dismiss the "saved" dialog so it can never stick on screen
+        {
+            static Uint32 dlg_at = 0;
+            if (a.dl.phase == 3) {
+                if (!dlg_at) dlg_at = SDL_GetTicks();
+                else if (SDL_GetTicks() - dlg_at > 4000) { a.dl.phase = 0; dlg_at = 0; }
+            } else dlg_at = 0;
+        }
+
         // ---- draw ----
         fill(a.ren, C_BG, 0, 0, a.W, a.H);
         switch (a.screen) {
@@ -1454,9 +1492,16 @@ int main(int argc, char** argv) {
             draw_text(a.ren, a.f_small, "card: SD" + std::to_string(a.cfg.card), a.W - 150, 13, C_DIM);
             int y0 = 52;
             const int cw = (a.W - 24) / PLAT_COLS, ch = 112;
+            const int pitch = ch + 6;
+            // scroll the grid so the selected tile is always visible
+            const int vis_rows = std::max(1, (a.H - 26 - y0) / pitch + 1);
+            const int total_rows = (int)((a.platforms.size() + PLAT_COLS - 1) / PLAT_COLS);
+            const int first_row = std::max(0, std::min(a.plat_sel / PLAT_COLS - vis_rows + 1,
+                                                       std::max(0, total_rows - vis_rows)));
             for (size_t i = 0; i < a.platforms.size(); i++) {
-                int col = i % PLAT_COLS, row = i / PLAT_COLS;
-                int x = 12 + col * cw + 4, y = y0 + row * (ch + 6);
+                int col = i % PLAT_COLS, row = (int)i / PLAT_COLS - first_row;
+                if (row < 0) continue;
+                int x = 12 + col * cw + 4, y = y0 + row * pitch;
                 if (y > a.H - 26) break;
                 bool sel = ((int)i == a.plat_sel);
                 fill(a.ren, sel ? C_PANEL2 : C_PANEL, x, y, cw - 8, ch);
@@ -1505,6 +1550,12 @@ int main(int argc, char** argv) {
             char pg[64];
             snprintf(pg, sizeof pg, "%d/%zu", a.rom_sel + 1, a.roms.size());
             draw_text(a.ren, a.f_small, pg, a.W - 110, 13, C_DIM);
+            if (a.roms.empty()) {
+                bool ld = a.loading.load();
+                draw_text_center(a.ren, a.f_body,
+                                 ld ? ("Loading " + p.name + "...") : "No roms",
+                                 a.W / 2, a.H / 2, ld ? C_TEXT : C_DIM);
+            }
 
             const int top = 46, bot = a.H - 30;
             const int list_x = 8, list_w = 348;
@@ -1635,7 +1686,7 @@ int main(int argc, char** argv) {
         }
         case Screen::Settings: {
             draw_text(a.ren, a.f_title, "Settings", 16, 10, C_TEXT);
-            const char* labels[] = {"Server URL", "Username", "Password", "API token", "Roms storage", "Reconnect", "Exit"};
+            const char* labels[] = {"Server URL", "Username", "Password", "API token", "Roms storage", "Swap A/B buttons", "Reconnect", "Exit"};
             std::string tok = a.cfg.token;
             if (tok.size() > 14) tok = tok.substr(0, 10) + "..." + tok.substr(tok.size() - 4);
             bool user_auth = !a.cfg.username.empty() && !a.cfg.password.empty();
@@ -1645,16 +1696,17 @@ int main(int argc, char** argv) {
                 a.cfg.password.empty() ? "(empty)" : std::string(a.cfg.password.size(), '*'),
                 tok.empty() ? "(empty)" : tok,
                 std::string(a.cfg.card == 1 ? "SD1  " + a.cfg.base1 : "SD2  " + a.cfg.base2),
+                a.cfg.swap_ab ? "on - A and B are swapped" : "off (default)",
                 std::string("reload platforms (auth: ") + (user_auth ? "user login" : (a.cfg.token.empty() ? "none" : "api token")) + ")",
                 "quit app"
             };
-            for (int i = 0; i < 7; i++) {
-                int y = 50 + i * 56;
+            for (int i = 0; i < 8; i++) {
+                int y = 46 + i * 50;
                 bool sel = i == a.settings_sel;
-                fill(a.ren, sel ? C_HI : C_PANEL, 16, y, a.W - 32, 52);
-                if (sel) box(a.ren, C_TEXT, 16, y, a.W - 32, 52);
-                draw_text(a.ren, a.f_body, labels[i], 28, y + 2, C_TEXT);
-                draw_text(a.ren, a.f_small, values[i], 28, y + 28, sel ? C_TEXT : C_DIM, nullptr, a.W - 60);
+                fill(a.ren, sel ? C_HI : C_PANEL, 16, y, a.W - 32, 46);
+                if (sel) box(a.ren, C_TEXT, 16, y, a.W - 32, 46);
+                draw_text(a.ren, a.f_body, labels[i], 28, y + 1, C_TEXT);
+                draw_text(a.ren, a.f_small, values[i], 28, y + 25, sel ? C_TEXT : C_DIM, nullptr, a.W - 60);
                 (void)labels;
             }
             draw_text(a.ren, a.f_small, "A: select/apply   B: back", 16, a.H - 24, C_DIM);
