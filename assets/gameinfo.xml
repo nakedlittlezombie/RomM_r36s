@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+    <game>
+        <path>./RomMDownloader.sh</path>
+        <name>RomMDownloader</name>
+        <desc>App for the R36S handheld (dArkOS / EMUELEC) that browses a RomM server, shows its platforms and ROMs with cover art, and downloads ROMs straight onto your SD card.</desc>
+        <image>./RomMDownloader/cover.png</image>
+		<releasedate>20261213T000000</releasedate>
+		<developer>nakedlittlezombie</developer>
+		<publisher>deeplabs</publisher>
+    </game>
+</gameList>

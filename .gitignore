@@ -5,8 +5,9 @@ build/
 package/
 vendor_stripped/
 
-# crash cores from qemu smoke tests
+# crash cores + ad-hoc test logs from qemu smoke tests
 qemu_*.core
+t*.log
 *.o
 *.core
 

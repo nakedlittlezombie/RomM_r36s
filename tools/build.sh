@@ -40,6 +40,17 @@ else
     echo "WARNING: assets/logos/*.png missing - platform tiles will use initials"
 fi
 
+# app metadata + art (PortMaster-style: gameinfo.xml, cover.png,
+# screenshot.png, thumb.png) - copied into the app folder so they land
+# in the zip before it is archived
+for f in gameinfo.xml cover.png screenshot.png thumb.png; do
+    if [ -f "assets/$f" ]; then
+        cp "assets/$f" "$OUT/"
+    else
+        echo "WARNING: assets/$f missing - app metadata/art incomplete"
+    fi
+done
+
 # fonts from the reference app
 cp "reference code/ThemeGallery/fonts/Exo2-Regular.ttf" \
    "reference code/ThemeGallery/fonts/Exo2-SemiBold.ttf" \

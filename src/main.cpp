@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -170,10 +171,75 @@ struct Rom {
     std::string name, fs_name, fs_path, platform_fs_slug;
     long long size = 0;
     std::string cover_small_path;   // server-relative /assets/... path
+    std::string cover_large_path;   // server-relative large cover (gamelist art)
     std::string url_cover;          // external fallback
+    std::string screenshot_path;    // server-relative screenshot (gamelist <image>)
     std::string summary;            // game description (for the detail panel)
+    std::string genre, developer, publisher;   // from metadatum, if present
+    long long first_release_ms = 0;            // epoch millis, if present
+    long player_count = 0;
     bool on_server = true;
 };
+
+// ---------------------------------------------------------------- helpers ---
+
+// strip a "?..." query (RomM asset paths carry ?ts=...)
+static std::string strip_query(std::string s) {
+    auto q = s.find('?');
+    if (q != std::string::npos) s = s.substr(0, q);
+    return s;
+}
+
+// escape text for XML character data
+static std::string xml_escape(const std::string& s) {
+    std::string o; o.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '&': o += "&amp;"; break;
+            case '<': o += "&lt;";  break;
+            case '>': o += "&gt;";  break;
+            case '"': o += "&quot;"; break;
+            default:  o += c;
+        }
+    }
+    return o;
+}
+
+// Remove trailing region/language/version tag groups from a file stem:
+// "Chrono Trigger (USA) (En,Fr)" -> "Chrono Trigger"  (the display name
+// convention used by the existing gamelist.xml collection).
+static std::string strip_trailing_tags(std::string s) {
+    std::string orig = s;
+    for (int pass = 0; pass < 8 && !s.empty(); pass++) {
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        if (s.empty()) break;
+        char o = s.back() == ')' ? '(' : (s.back() == ']' ? '[' : 0);
+        if (!o) break;
+        size_t p = s.rfind(o);
+        if (p == std::string::npos || p == 0) break;
+        std::string tag = s.substr(p + 1, s.size() - p - 2);
+        if (tag.size() > 36) break;
+        bool ok = !tag.empty();
+        for (char c : tag)
+            if (!(isalnum((unsigned char)c) || std::strchr(" ,.+-!#&'/", c))) { ok = false; break; }
+        if (!ok) break;
+        s = s.substr(0, p);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    return s.empty() ? orig : s;
+}
+
+// epoch millis -> EmulationStation <releasedate> format (YYYYMMDDT000000)
+static std::string fmt_releasedate(long long ms) {
+    if (ms <= 0) return "";
+    time_t t = (time_t)(ms / 1000);
+    struct tm tmv;
+    gmtime_r(&t, &tmv);
+    char buf[24];
+    snprintf(buf, sizeof buf, "%04d%02d%02dT000000",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    return buf;
+}
 
 // ------------------------------------------------------------- romm api ---
 
@@ -464,12 +530,28 @@ public:
                 r.fs_path = rv.get_str("fs_path");
                 r.platform_fs_slug = rv.get_str("platform_fs_slug");
                 r.size = rv.get_i64("fs_size_bytes");
-                r.cover_small_path = rv.get_str("path_cover_small");
+                r.cover_small_path = strip_query(rv.get_str("path_cover_small"));
+                r.cover_large_path = strip_query(rv.get_str("path_cover_large"));
                 r.summary = rv.get_str("summary");
-                // strip ?ts=... query
-                auto q = r.cover_small_path.find('?');
-                if (q != std::string::npos) r.cover_small_path = r.cover_small_path.substr(0, q);
                 r.url_cover = rv.get_str("url_cover");
+                // screenshot for the gamelist <image> tag: prefer the first
+                // merged screenshot, else the single screenshot_path field
+                if (const mj::Array* shots = rv.get_arr("merged_screenshots")) {
+                    if (!shots->empty() && shots->front().type == mj::Type::String)
+                        r.screenshot_path = strip_query(shots->front().str);
+                }
+                if (r.screenshot_path.empty())
+                    r.screenshot_path = strip_query(rv.get_str("screenshot_path"));
+                if (const mj::Value* m = rv.find("metadatum")) {
+                    if (const mj::Array* g = m->get_arr("genres"))
+                        if (!g->empty() && g->front().type == mj::Type::String) r.genre = g->front().str;
+                    if (const mj::Array* d = m->get_arr("developers"))
+                        if (!d->empty() && d->front().type == mj::Type::String) r.developer = d->front().str;
+                    if (const mj::Array* pb = m->get_arr("publishers"))
+                        if (!pb->empty() && pb->front().type == mj::Type::String) r.publisher = pb->front().str;
+                    r.first_release_ms = (long long)m->get_num("first_release_date");
+                    r.player_count = (long)m->get_num("player_count");
+                }
                 r.on_server = rv.get_bool("has_file_on_disk", true);
                 if (r.id) dst.push_back(r);
             }
@@ -932,6 +1014,7 @@ struct App {
             }
             // extract
             dl.phase = 2;
+            std::string first_file;   // first extracted file, for metadata
             FILE* f = fopen(zip.c_str(), "rb");
             if (!f) { dl.error = "cannot open zip"; dl.phase = 4; dl.active = false; return; }
             long fsize = 0; fseek(f, 0, SEEK_END); fsize = ftell(f); fseek(f, 0, SEEK_SET);
@@ -951,18 +1034,128 @@ struct App {
                 if (!o) return false;
                 fwrite(data, 1, len, o);
                 fclose(o);
+                if (first_file.empty()) first_file = out;
                 return true;
             });
             fclose(f);
             remove(zip.c_str());
             if (!ok) { dl.error = "extract failed"; dl.phase = 4; }
-            else { dl.phase = 3; dl.rom_name = r.name + "  -  saved"; }
+            else {
+                // metadata pass: cover art + screenshot + gamelist.xml entry,
+                // matching the layout of the existing /roms collection
+                finalize_download(r, first_file);
+                dl.phase = 3; dl.rom_name = r.name + "  -  saved";
+            }
             dl.active = false;
         });
     }
 
     void cancel_download() {
         if (dl.active && dl.phase == 1) dl.cancel = true;
+    }
+
+    // After a successful extraction: download the cover/screenshot into the
+    // platform's media folders and register the game in gamelist.xml.
+    // Layout matches the existing collection:
+    //   <platform>/media/boxes/<name>.jpg    cover art  -> <thumbnail>
+    //   <platform>/media/images/<name>.jpg   screenshot -> <image>
+    //   <platform>/gamelist.xml              <game> entry
+    void finalize_download(const Rom& r, const std::string& file_path) {
+        if (file_path.empty()) return;
+        namespace fs = std::filesystem;
+        std::string dir   = fs::path(file_path).parent_path().string();
+        std::string fname = fs::path(file_path).filename().string();
+        std::string base  = fs::path(file_path).stem().string();
+        std::string disp  = strip_trailing_tags(base);
+        if (disp.empty()) disp = base;
+
+        // cover: large -> small -> external url
+        std::string cover;
+        if (!r.cover_large_path.empty()) cover = join(api.server, r.cover_large_path);
+        else if (!r.cover_small_path.empty()) cover = join(api.server, r.cover_small_path);
+        else cover = r.url_cover;
+        std::string shot = r.screenshot_path;
+        if (!shot.empty() && shot[0] == '/') shot = join(api.server, shot);
+
+        std::string box = join(dir, "media/boxes") + "/" + base + ".jpg";
+        std::string img = join(dir, "media/images") + "/" + base + ".jpg";
+        mkdirs(join(dir, "media/boxes"));
+        mkdirs(join(dir, "media/images"));
+
+        bool has_box = false, has_img = false;
+        std::atomic<long long> z{0};
+        std::string err;
+        if (!cover.empty()) {
+            long rc = api.download_to(cover, box, &z, &z, &err, 20);
+            has_box = (rc == 200 && file_size_of(box) > 0);
+            TRACE("finalize: cover rc=%ld -> %s %s\n", rc, box.c_str(), err.c_str());
+            if (!has_box) remove(box.c_str());
+        }
+        if (!shot.empty()) {
+            long rc = api.download_to(shot, img, &z, &z, &err, 20);
+            has_img = (rc == 200 && file_size_of(img) > 0);
+            TRACE("finalize: screenshot rc=%ld -> %s %s\n", rc, img.c_str(), err.c_str());
+            if (!has_img) remove(img.c_str());
+        }
+        if (!has_img && has_box) {
+            // no screenshot on the server: reuse the cover art for <image>
+            std::ifstream in(box, std::ios::binary);
+            std::ofstream o(img, std::ios::binary);
+            if (o) o << in.rdbuf();
+            has_img = file_exists(img) && file_size_of(img) > 0;
+        }
+        update_gamelist_xml(dir, base, fname, disp, r, has_box, has_img);
+        TRACE("finalize: gamelist updated for %s\n", file_path.c_str());
+    }
+
+    // insert (or replace) the <game> entry for the just-downloaded file
+    void update_gamelist_xml(const std::string& dir, const std::string& base,
+                             const std::string& fname, const std::string& disp,
+                             const Rom& r, bool has_box, bool has_img) {
+        std::string gp = join(dir, "gamelist.xml");
+        std::string path_tag = "<path>./" + xml_escape(fname) + "</path>";
+        std::string block = "\t<game>\n";
+        block += "\t\t" + path_tag + "\n";
+        block += "\t\t<name>" + xml_escape(disp) + "</name>\n";
+        if (!r.genre.empty())     block += "\t\t<genre>" + xml_escape(r.genre) + "</genre>\n";
+        if (!r.developer.empty()) block += "\t\t<developer>" + xml_escape(r.developer) + "</developer>\n";
+        if (!r.publisher.empty()) block += "\t\t<publisher>" + xml_escape(r.publisher) + "</publisher>\n";
+        if (r.player_count > 0) {
+            char b[16]; snprintf(b, sizeof b, "%ld", r.player_count);
+            block += std::string("\t\t<players>") + b + "</players>\n";
+        }
+        std::string rd = fmt_releasedate(r.first_release_ms);
+        if (!rd.empty()) block += "\t\t<releasedate>" + rd + "</releasedate>\n";
+        if (!r.summary.empty()) block += "\t\t<desc>" + xml_escape(r.summary) + "</desc>\n";
+        if (has_box) block += "\t\t<thumbnail>./media/boxes/" + xml_escape(base) + ".jpg</thumbnail>\n";
+        if (has_img) block += "\t\t<image>./media/images/" + xml_escape(base) + ".jpg</image>\n";
+        block += "\t</game>\n";
+
+        std::string doc;
+        {
+            std::ifstream in(gp);
+            if (in) { std::ostringstream ss; ss << in.rdbuf(); doc = ss.str(); }
+        }
+        if (doc.find("</gameList>") == std::string::npos) {
+            doc = "<?xml version='1.0' encoding='utf-8'?>\n<gameList>\n" + block + "</gameList>\n";
+        } else {
+            // drop any previous entry for the same file, then insert the new one
+            size_t pos = doc.find(path_tag);
+            while (pos != std::string::npos) {
+                size_t gs = doc.rfind("\t<game>", pos);
+                size_t ge = doc.find("</game>", pos);
+                if (gs == std::string::npos || ge == std::string::npos) break;
+                size_t end = ge + 7;
+                if (end < doc.size() && doc[end] == '\n') end++;
+                doc.erase(gs, end - gs);
+                pos = doc.find(path_tag);
+            }
+            size_t ins = doc.rfind("</gameList>");
+            doc.insert(ins, block);
+        }
+        std::ofstream out(gp);
+        out << doc;
+        out.close();
     }
 };
 
@@ -994,7 +1187,7 @@ static void box(SDL_Renderer* r, const SDL_Color& c, int x, int y, int w, int h)
 }
 
 static SDL_Texture* text_tex(SDL_Renderer* r, TTF_Font* f, const std::string& s, const SDL_Color& c) {
-    if (!f) return nullptr;
+    if (!f || s.empty()) return nullptr;
     SDL_Surface* surf = TTF_RenderUTF8_Blended(f, s.c_str(), c);
     if (!surf) return nullptr;
     SDL_Texture* t = SDL_CreateTextureFromSurface(r, surf);
@@ -1028,6 +1221,7 @@ static void draw_text(SDL_Renderer* r, TTF_Font* f, const std::string& s, int x,
 }
 
 static void draw_text_center(SDL_Renderer* r, TTF_Font* f, const std::string& s, int cx, int y, const SDL_Color& c) {
+    if (s.empty() || !f) return;   // SDL_ttf segfaults on a NULL font
     int w, h; TTF_SizeUTF8(f, s.c_str(), &w, &h);
     draw_text(r, f, s, cx - w / 2, y, c);
 }
@@ -1385,7 +1579,11 @@ int main(int argc, char** argv) {
         Uint32 now = SDL_GetTicks();
         // simple frame pacing for dummy driver
         if (getenv("SDL_VIDEODRIVER") && strcmp(getenv("SDL_VIDEODRIVER"), "dummy") == 0) {
-            if (now - last < 33) { SDL_Delay(1); pump(e, false); continue; }
+            // don't pump here: a press landing in this window would have its
+            // edge consumed and thrown away (e resets on every pump call).
+            // Letting SDL events queue means the processing pump below sees
+            // them, and polled edge state isn't advanced behind its back.
+            if (now - last < 33) { SDL_Delay(1); continue; }
         }
         last = now;
 
@@ -1445,6 +1643,13 @@ int main(int argc, char** argv) {
         case Screen::Settings: {
             if (e.dpad_up) move_sel(0, -1, 1);
             if (e.dpad_down) move_sel(0, 1, 1);
+            // left/right also flips boolean rows (4: storage card, 5: A/B
+            // swap) - works even when the physical A vs B labels confuse you
+            if ((e.dpad_left || e.dpad_right) && (a.settings_sel == 4 || a.settings_sel == 5)) {
+                if (a.settings_sel == 4) { a.cfg.card = a.cfg.card == 1 ? 2 : 1; TRACE("settings: card -> %d\n", a.cfg.card); }
+                else { a.cfg.swap_ab = !a.cfg.swap_ab; TRACE("settings: swap_ab -> %d\n", (int)a.cfg.swap_ab); }
+                a.cfg.save();
+            }
             if (e.a) {
                 switch (a.settings_sel) {
                     case 0: a.kb_field = "server"; a.kb_value = a.cfg.server; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
@@ -1452,7 +1657,7 @@ int main(int argc, char** argv) {
                     case 2: a.kb_field = "password"; a.kb_value = a.cfg.password; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 3: a.kb_field = "token"; a.kb_value = a.cfg.token; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 4: a.cfg.card = a.cfg.card == 1 ? 2 : 1; a.cfg.save(); break;
-                    case 5: a.cfg.swap_ab = !a.cfg.swap_ab; a.cfg.save(); break;
+                    case 5: a.cfg.swap_ab = !a.cfg.swap_ab; a.cfg.save(); TRACE("settings: swap_ab -> %d\n", (int)a.cfg.swap_ab); break;
                     case 6: a.hide_downloaded = false; a.search_term.clear(); a.api.invalidate_auth(); a.refresh_platforms(); break;
                     case 7: running = false; break;
                 }
@@ -1491,18 +1696,21 @@ int main(int argc, char** argv) {
             draw_text(a.ren, a.f_title, "RomM", 14, 6, C_TEXT);
             draw_text(a.ren, a.f_small, "card: SD" + std::to_string(a.cfg.card), a.W - 150, 13, C_DIM);
             int y0 = 52;
-            const int cw = (a.W - 24) / PLAT_COLS, ch = 112;
+            const int cw = (a.W - 24) / PLAT_COLS;
+            // tile height sized so exactly 4 whole rows fit above the 26px
+            // footer (with a fixed ch=112 the 4th row was always cut in half)
+            const int ch = std::max(60, (a.H - 26 - y0 - 18) / 4);
             const int pitch = ch + 6;
-            // scroll the grid so the selected tile is always visible
-            const int vis_rows = std::max(1, (a.H - 26 - y0) / pitch + 1);
+            // scroll the grid so the selected tile is always fully visible
+            const int vis_rows = std::max(1, (a.H - 26 - y0 + 6) / pitch);
             const int total_rows = (int)((a.platforms.size() + PLAT_COLS - 1) / PLAT_COLS);
             const int first_row = std::max(0, std::min(a.plat_sel / PLAT_COLS - vis_rows + 1,
                                                        std::max(0, total_rows - vis_rows)));
             for (size_t i = 0; i < a.platforms.size(); i++) {
                 int col = i % PLAT_COLS, row = (int)i / PLAT_COLS - first_row;
                 if (row < 0) continue;
+                if (row >= vis_rows) break;
                 int x = 12 + col * cw + 4, y = y0 + row * pitch;
-                if (y > a.H - 26) break;
                 bool sel = ((int)i == a.plat_sel);
                 fill(a.ren, sel ? C_PANEL2 : C_PANEL, x, y, cw - 8, ch);
                 if (sel) { box(a.ren, C_HI, x, y, cw - 8, ch); box(a.ren, C_HI, x + 1, y + 1, cw - 10, ch - 2); }
