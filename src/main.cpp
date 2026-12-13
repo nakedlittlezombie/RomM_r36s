@@ -30,6 +30,7 @@
 #include <thread>
 #include <vector>
 #include <chrono>
+#include <ctime>
 
 #include "json.hpp"
 #include "zip.hpp"
@@ -105,6 +106,8 @@ static std::string lower(std::string s) { for (auto& c : s) c = tolower((unsigne
 struct Config {
     std::string server = "http://192.168.6.134";
     std::string token  = "rmm_7bcca5fdbf6434ac940c4c3d7718556dd65a72b123c3b5453a16d0268c2846af";
+    std::string username;               // user auth: when set (with password) a JWT
+    std::string password;               // is fetched from the server instead of `token`
     int card = 1;                       // 1 = /roms, 2 = /roms2
     std::string base1 = "/roms";
     std::string base2 = "/roms2";
@@ -123,6 +126,8 @@ struct Config {
             std::string v = trim(line.substr(line.find('=') + 1));
             if (k == "server") server = v;
             else if (k == "token") token = v;
+            else if (k == "username") username = v;
+            else if (k == "password") password = v;
             else if (k == "card") card = atoi(v.c_str());
             else if (k == "base1") base1 = v;
             else if (k == "base2") base2 = v;
@@ -130,6 +135,8 @@ struct Config {
         if (getenv("ROMM_SERVER")) server = getenv("ROMM_SERVER");
         while (server.size() > 1 && server.back() == '/') server.pop_back();
         if (getenv("ROMM_TOKEN"))  token  = getenv("ROMM_TOKEN");
+        if (getenv("ROMM_USERNAME")) username = getenv("ROMM_USERNAME");
+        if (getenv("ROMM_PASSWORD")) password = getenv("ROMM_PASSWORD");
         if (getenv("ROMM_BASE1"))  base1  = getenv("ROMM_BASE1");
         if (getenv("ROMM_BASE2"))  base2  = getenv("ROMM_BASE2");
     }
@@ -137,6 +144,8 @@ struct Config {
         std::ofstream f(path());
         f << "server=" << server << "\n"
           << "token=" << token << "\n"
+          << "username=" << username << "\n"
+          << "password=" << password << "\n"
           << "card=" << card << "\n"
           << "base1=" << base1 << "\n"
           << "base2=" << base2 << "\n";
@@ -167,96 +176,229 @@ struct Rom {
 class RommClient {
 public:
     std::string server;
-    std::string token;
+    std::string token;       // static API token (Authorization: Bearer)
+    std::string username;    // user auth: when set (with password), a JWT is
+    std::string password;    // fetched via POST /api/token and used instead
+    std::string auth_err;    // last login failure reason, for display
 
     RommClient() { curl_global_init(CURL_GLOBAL_DEFAULT); }
     ~RommClient() { curl_global_cleanup(); }
 
     static size_t discard(void*, size_t sz, size_t n, void*) { return sz * n; }
 
+    // Resolve the bearer token for requests: user JWT when username/password
+    // are configured (lazy login, refreshed when expired), else the API token.
+    std::string bearer() {
+        std::lock_guard<std::mutex> g(auth_mu);
+        if (username.empty() && password.empty()) return token;
+        if (jwt.empty() || (long long)time(nullptr) >= jwt_exp) {
+            std::string lerr;
+            if (!login_locked(lerr)) {
+                auth_err = lerr;
+                TRACE("login failed: %s\n", lerr.c_str());
+                return token;   // fall back to the static token if set
+            }
+            auth_err.clear();
+        }
+        return jwt;
+    }
+
+    // Drop the cached JWT so the next request logs in again.
+    void invalidate_auth() { std::lock_guard<std::mutex> g(auth_mu); jwt.clear(); jwt_exp = 0; }
+
+    static std::string urlenc(const std::string& s) {
+        static const char* hex = "0123456789ABCDEF";
+        std::string o;
+        for (unsigned char c : s) {
+            if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+            else if (c == ' ') o += '+';
+            else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+        }
+        return o;
+    }
+
     // GET a url, returns body (empty string on transport error).
+    // Retries once after re-login when the server rejects the JWT (401).
     bool get(const std::string& url, std::string& out, std::string* err = nullptr,
              long timeout_s = 15) {
-        CURL* c = curl_easy_init();
-        if (!c) { if (err) *err = "curl init"; return false; }
         std::string body;
-        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, +[](void* p, size_t s, size_t n, void* u) -> size_t {
-            static_cast<std::string*>(u)->append((const char*)p, s * n);
-            return s * n;
-        });
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
-        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_s);
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
-        curl_easy_setopt(c, CURLOPT_USERAGENT, "RomMDownloader/1.0");
-        struct curl_slist* hdr = nullptr;
-        if (!token.empty()) {
-            std::string h = "Authorization: Bearer " + token;
-            hdr = curl_slist_append(hdr, h.c_str());
-        }
-        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
-        CURLcode rc = curl_easy_perform(c);
         long http = 0;
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
-        TRACE("get %s -> rc=%d http=%ld body=%zu\n", url.c_str(), (int)rc, http, body.size());
-        curl_slist_free_all(hdr);
-        curl_easy_cleanup(c);
-        if (rc != CURLE_OK) {
-            if (err) *err = curl_easy_strerror(rc);
-            return false;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            body.clear();
+            http = 0;
+            CURL* c = curl_easy_init();
+            if (!c) { if (err) *err = "curl init"; return false; }
+            std::string btok = bearer();
+            curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, +[](void* p, size_t s, size_t n, void* u) -> size_t {
+                static_cast<std::string*>(u)->append((const char*)p, s * n);
+                return s * n;
+            });
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+            curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+            curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_s);
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+            curl_easy_setopt(c, CURLOPT_USERAGENT, "RomMDownloader/1.0");
+            struct curl_slist* hdr = nullptr;
+            if (!btok.empty()) {
+                std::string h = "Authorization: Bearer " + btok;
+                hdr = curl_slist_append(hdr, h.c_str());
+            }
+            curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+            CURLcode rc = curl_easy_perform(c);
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+            TRACE("get %s -> rc=%d http=%ld body=%zu\n", url.c_str(), (int)rc, http, body.size());
+            curl_slist_free_all(hdr);
+            curl_easy_cleanup(c);
+            if (rc != CURLE_OK) {
+                if (err) *err = curl_easy_strerror(rc);
+                return false;
+            }
+            if (http == 401 && !username.empty() && attempt == 0) { invalidate_auth(); continue; }
+            break;
         }
         if (http >= 400) {
-            if (err) *err = "HTTP " + std::to_string(http);
+            if (err) {
+                *err = "HTTP " + std::to_string(http);
+                if (!auth_err.empty()) *err += " (" + auth_err + ")";
+                // include the server's error message when present
+                size_t q = body.find("\"detail\"");
+                if (q != std::string::npos) {
+                    size_t c1 = body.find('"', q + 8);
+                    size_t c2 = c1 == std::string::npos ? std::string::npos : body.find('"', c1 + 1);
+                    if (c1 != std::string::npos && c2 != std::string::npos && c2 > c1)
+                        *err += ": " + body.substr(c1 + 1, c2 - c1 - 1);
+                }
+            }
             // still return body so caller can inspect error json
         }
         out = std::move(body);
         return http < 400;
     }
 
+private:
+    std::string jwt;
+    long long jwt_exp = 0;
+    std::mutex auth_mu;
+
+    // Exchange username/password for a JWT (OAuth2 password grant).
+    // Older RomM builds serve POST /api/token, newer ones /api/auth/token,
+    // so both paths are tried. No cookies are sent, which also skips the
+    // server's CSRF check. Must be called with auth_mu held.
+    bool login_locked(std::string& err) {
+        const char* paths[] = { "/api/token", "/api/auth/token" };
+        for (const char* path : paths) {
+            std::string form = "grant_type=password&username=" + urlenc(username)
+                             + "&password=" + urlenc(password);
+            std::string body;
+            long http = 0;
+            CURL* c = curl_easy_init();
+            if (!c) { err = "curl init"; return false; }
+            curl_easy_setopt(c, CURLOPT_URL, (server + path).c_str());
+            curl_easy_setopt(c, CURLOPT_POST, 1L);
+            curl_easy_setopt(c, CURLOPT_POSTFIELDS, form.c_str());
+            curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)form.size());
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, +[](void* p, size_t s, size_t n, void* u) -> size_t {
+                static_cast<std::string*>(u)->append((const char*)p, s * n);
+                return s * n;
+            });
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+            curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+            curl_easy_setopt(c, CURLOPT_TIMEOUT, 20L);
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+            curl_easy_setopt(c, CURLOPT_USERAGENT, "RomMDownloader/1.0");
+            struct curl_slist* hdr = curl_slist_append(nullptr, "Content-Type: application/x-www-form-urlencoded");
+            curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+            CURLcode rc = curl_easy_perform(c);
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+            curl_slist_free_all(hdr);
+            curl_easy_cleanup(c);
+            TRACE("login %s -> rc=%d http=%ld body=%s\n", path, (int)rc, http, body.c_str());
+            if (rc != CURLE_OK) { err = curl_easy_strerror(rc); return false; }
+            if (http == 404) continue;   // endpoint moved; try the next path
+            if (http >= 400) {
+                err = "login HTTP " + std::to_string(http);
+                size_t q = body.find("\"detail\"");
+                if (q != std::string::npos) {
+                    size_t c1 = body.find('"', q + 8);
+                    size_t c2 = c1 == std::string::npos ? std::string::npos : body.find('"', c1 + 1);
+                    if (c1 != std::string::npos && c2 != std::string::npos && c2 > c1)
+                        err += ": " + body.substr(c1 + 1, c2 - c1 - 1);
+                }
+                return false;
+            }
+            try {
+                mj::Value v = mj::parse(body);
+                const mj::Value* at = v.find("access_token");
+                if (!at || at->type != mj::Type::String || at->str.empty()) {
+                    err = "login: no access_token in response";
+                    return false;
+                }
+                jwt = at->str;
+                long long expires = (long long)v.get_num("expires", 3600.0);
+                if (expires < 60) expires = 3600;
+                jwt_exp = (long long)time(nullptr) + expires - 30;
+                TRACE("login ok, jwt exp in %llds\n", jwt_exp - (long long)time(nullptr));
+                return true;
+            } catch (const std::exception& e) {
+                err = std::string("login: bad json: ") + e.what();
+                return false;
+            }
+        }
+        err = "login: no token endpoint on server";
+        return false;
+    }
+
+public:
+
     // Download url to a temp file, reporting progress. Returns http status.
+    // Retries once after re-login when the server rejects the JWT (401).
     long download_to(const std::string& url, const std::string& dest,
                      std::atomic<long long>* done, std::atomic<long long>* total,
                      std::string* err = nullptr, long timeout_s = 0) {
-        CURL* c = curl_easy_init();
-        FILE* f = fopen(dest.c_str(), "wb");
-        if (!c || !f) { if (err) *err = "init"; if (f) fclose(f); if (c) curl_easy_cleanup(c); return -1; }
-        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, +[](void* p, size_t s, size_t n, void* u) -> size_t {
-            fwrite(p, 1, s * n, (FILE*)u);
-            return s * n;
-        });
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
-        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-        if (timeout_s) curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_s);
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
-        curl_easy_setopt(c, CURLOPT_USERAGENT, "RomMDownloader/1.0");
-        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-        struct ProgCtx { std::atomic<long long>* done; std::atomic<long long>* total; } pctx{done, total};
-        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &pctx);
-        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION,
-            +[](void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) -> int {
-                auto* pc = static_cast<ProgCtx*>(clientp);
-                if (pc->done) pc->done->store((long long)dlnow);
-                if (pc->total && dltotal > 0) pc->total->store((long long)dltotal);
-                return 0;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            CURL* c = curl_easy_init();
+            FILE* f = fopen(dest.c_str(), "wb");
+            if (!c || !f) { if (err) *err = "init"; if (f) fclose(f); if (c) curl_easy_cleanup(c); return -1; }
+            curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, +[](void* p, size_t s, size_t n, void* u) -> size_t {
+                fwrite(p, 1, s * n, (FILE*)u);
+                return s * n;
             });
-        std::string hdr_auth = "Authorization: Bearer " + token;
-        struct curl_slist* hdr = curl_slist_append(nullptr, hdr_auth.c_str());
-        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
-        CURLcode rc = curl_easy_perform(c);
-        long http = 0;
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
-        if (total) {
-            curl_off_t t = 0;
-            curl_easy_getinfo(c, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &t);
-            if (t > 0) total->store((long long)t);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
+            curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+            if (timeout_s) curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_s);
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+            curl_easy_setopt(c, CURLOPT_USERAGENT, "RomMDownloader/1.0");
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            struct ProgCtx { std::atomic<long long>* done; std::atomic<long long>* total; } pctx{done, total};
+            curl_easy_setopt(c, CURLOPT_XFERINFODATA, &pctx);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION,
+                +[](void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) -> int {
+                    auto* pc = static_cast<ProgCtx*>(clientp);
+                    if (pc->done) pc->done->store((long long)dlnow);
+                    if (pc->total && dltotal > 0) pc->total->store((long long)dltotal);
+                    return 0;
+                });
+            std::string btok = bearer();
+            struct curl_slist* hdr = curl_slist_append(nullptr, ("Authorization: Bearer " + btok).c_str());
+            curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+            CURLcode rc = curl_easy_perform(c);
+            long http = 0;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+            if (total) {
+                curl_off_t t = 0;
+                curl_easy_getinfo(c, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &t);
+                if (t > 0) total->store((long long)t);
+            }
+            fclose(f);
+            curl_slist_free_all(hdr);
+            curl_easy_cleanup(c);
+            if (rc != CURLE_OK) { if (err) *err = curl_easy_strerror(rc); return -1; }
+            if (http == 401 && !username.empty() && attempt == 0) { invalidate_auth(); continue; }
+            return http;
         }
-        fclose(f);
-        curl_slist_free_all(hdr);
-        curl_easy_cleanup(c);
-        if (rc != CURLE_OK) { if (err) *err = curl_easy_strerror(rc); return -1; }
-        return http;
+        return -1;
     }
 
     bool fetch_platforms(std::vector<Platform>& out, std::string& err) {
@@ -284,7 +426,7 @@ public:
     bool fetch_roms(long platform_id, std::vector<Rom>& out, std::string& err) {
         out.clear();
         long offset = 0;
-        const long page = 500;
+        const long page = 200;   // server caps limit somewhere >=200 (500 returns junk)
         long total = 0;
         do {
             std::ostringstream u;
@@ -323,6 +465,40 @@ public:
         return true;
     }
 };
+
+// ---------------------------------------------------- platform logo names ---
+
+// Maps RomM slugs onto the bundled logo PNG names (from the ES "logos" set).
+static const std::map<std::string, std::string> LOGO_ALIAS = {
+    {"dc", "dreamcast"}, {"neo-geo-pocket", "ngp"}, {"neo-geo-pocket-color", "ngpc"},
+    {"psp-minis", "pspminis"}, {"new-nintendo-3ds", "n64"}, {"sega-cd", "segacd"},
+    {"sega-32x", "sega32x"}, {"sega-genesis", "genesis"}, {"sega-mega-drive", "genesis"},
+    {"sega-saturn", "saturn"}, {"sega-game-gear", "gamegear"}, {"sega-master-system", "mastersystem"},
+    {"pc-engine", "pcengine"}, {"pc-engine-cd", "pcenginecd"}, {"pc-fx", "pcfx"},
+    {"nintendo-entertainment-system", "nes"}, {"super-nintendo", "snes"},
+    {"nintendo-64", "n64"}, {"nintendo-ds", "nds"}, {"nintendo-gamecube", "gc"},
+    {"nintendo-3ds", "n64"}, {"playstation", "psx"}, {"playstation-2", "psp"},
+    {"turbo-grafx-16", "tg16"}, {"turbo-grafx-16-cd", "tg-cd"},
+    {"game-boy", "gb"}, {"game-boy-advance", "gba"}, {"game-boy-color", "gbc"},
+    {"super-grafx", "supergrafx"}, {"amiga-cd32", "amigacd32"},
+    {"amstrad-cpc", "amstradcpc"}, {"atari-8-bit", "atari800"},
+    {"commodore-64", "c64"}, {"commodore-128", "c128"}, {"commodore-16", "c16"},
+    {"commodore-plus4", "c16"}, {"microsoft-msx", "msx"}, {"apple-ii", "apple2"},
+    {"apple-iigs", "apple2"}, {"sufami-turbo", "snes"}, {"satellaview", "satellaview"},
+};
+
+static std::string norm_slug(const std::string& s) {
+    std::string o;
+    for (char c : s) if (isalnum((unsigned char)c)) o += (char)tolower((unsigned char)c);
+    return o;
+}
+
+static std::string logo_name_for(const std::string& slug) {
+    if (slug.empty()) return "";
+    auto it = LOGO_ALIAS.find(lower(slug));
+    if (it != LOGO_ALIAS.end()) return it->second;
+    return norm_slug(slug);
+}
 
 // --------------------------------------------------------- es_systems map ---
 
@@ -414,6 +590,32 @@ struct App {
     DLState dl;
     std::thread dl_thread;
 
+    // ---- async rom loading ----------------------------------------------
+    std::thread load_thread;
+    std::atomic<bool> loading{false};
+    std::atomic<bool> load_cancel{false};
+    std::atomic<bool> load_finished{false};
+    std::atomic<bool> load_error{false};
+    std::string load_error_msg;
+    std::mutex load_mu;
+    long loading_platform_id = 0;
+    std::string loading_platform_name;
+    std::vector<Rom> loaded_roms;
+    std::map<long, std::vector<Rom>> rom_cache;   // platform_id -> roms
+
+    // ---- platform logo cache ---------------------------------------------
+    std::map<std::string, SDL_Surface*> logos;
+    SDL_Surface* get_logo(const std::string& slug) {
+        std::string cand = logo_name_for(slug);
+        if (cand.empty()) return nullptr;
+        auto it = logos.find(cand);
+        if (it != logos.end()) return it->second;
+        std::string path = join(exe_dir(), "logos") + "/" + cand + ".png";
+        SDL_Surface* s = file_exists(path) ? IMG_Load(path.c_str()) : nullptr;
+        logos.emplace(cand, s);
+        return s;
+    }
+
     std::map<std::string, std::string> es_map;
 
     SDL_Window* win = nullptr;
@@ -468,16 +670,60 @@ struct App {
     void refresh_roms() {
         if (platforms.empty()) return;
         const Platform& p = platforms[plat_sel];
-        std::string err;
-        status_line = "Loading " + p.name + "...";
+        // reuse a previous load for this platform if we have it
+        auto cit = rom_cache.find(p.id);
+        if (cit != rom_cache.end() && !cit->second.empty()) {
+            all_roms = cit->second;
+            apply_filter();
+            rom_sel = 0; rom_page = 0;
+            return;
+        }
+        if (loading.load()) return;
+        if (load_thread.joinable()) load_thread.join();
+        loading = true; load_cancel = false; load_finished = false; load_error = false;
+        load_error_msg.clear();
+        loading_platform_id = p.id; loading_platform_name = p.name;
         all_roms.clear();
-        if (!api.fetch_roms(p.id, all_roms, err)) {
+        status_line = "Loading " + p.name + "...";
+        load_thread = std::thread([this, p]() {
+            std::string err;
+            std::vector<Rom> roms;
+            bool ok = api.fetch_roms(p.id, roms, err);
+            if (ok) {
+                std::sort(roms.begin(), roms.end(), [](const Rom& x, const Rom& y) {
+                    return lower(x.name) < lower(y.name);
+                });
+                std::lock_guard<std::mutex> g(load_mu);
+                loaded_roms = std::move(roms);
+                rom_cache[p.id] = loaded_roms;
+            } else {
+                std::lock_guard<std::mutex> g(load_mu);
+                load_error_msg = err;
+            }
+            load_error = !ok;
+            load_finished = true;
+            loading = false;
+        });
+    }
+
+    // Called from the main loop once the background load has finished.
+    void finish_rom_load() {
+        if (!load_finished.load()) return;
+        load_finished = false;
+        if (load_thread.joinable()) load_thread.join();
+        if (load_error) {
+            std::string e;
+            { std::lock_guard<std::mutex> g(load_mu); e = load_error_msg; load_error_msg.clear(); }
             status_line = "";
-            error_msg = "Could not load roms:\n" + err;
+            error_msg = "Could not load roms for " + loading_platform_name + ":\n" + e;
             screen = Screen::Error;
             return;
         }
+        std::vector<Rom> roms;
+        { std::lock_guard<std::mutex> g(load_mu); roms = std::move(loaded_roms); loaded_roms.clear(); }
+        all_roms = std::move(roms);
         apply_filter();
+        rom_sel = 0; rom_page = 0;
         status_line = "";
     }
 
@@ -572,10 +818,15 @@ struct App {
             long fsize = 0; fseek(f, 0, SEEK_END); fsize = ftell(f); fseek(f, 0, SEEK_SET);
             auto entries = mini_zip::read_central(f, fsize);
             bool ok = mini_zip::extract_all(f, entries, [&](const std::string& name, const uint8_t* data, size_t len) {
-                // zip entries look like "roms/<fs_slug>/<file>"; strip leading "roms/"
+                // zip entries look like "roms/<fs_slug>/<file>"; the internal
+                // structure already matches the device layout, so strip the
+                // leading "roms/" and join onto the selected card's base
+                // (/roms or /roms2) instead of base (which includes the
+                // platform folder and would double it: /roms/nes/nes/...).
                 std::string rel = name;
                 if (rel.rfind("roms/", 0) == 0) rel = rel.substr(5);
-                std::string out = join(base, rel);
+                if (rel.rfind("roms\\", 0) == 0) rel = rel.substr(5);
+                std::string out = join(cfg.base(), rel);
                 mkdirs(std::filesystem::path(out).parent_path().string());
                 FILE* o = fopen(out.c_str(), "wb");
                 if (!o) return false;
@@ -600,14 +851,17 @@ static App g_app;
 
 // ---------------------------------------------------------------- render ---
 
-static const SDL_Color C_BG      { 16, 18, 28, 255 };
-static const SDL_Color C_PANEL   { 32, 36, 52, 255 };
-static const SDL_Color C_HI      { 70, 130, 240, 255 };
-static const SDL_Color C_TEXT    { 230, 232, 240, 255 };
-static const SDL_Color C_DIM     { 140, 145, 160, 255 };
-static const SDL_Color C_OK      { 90, 200, 110, 255 };
-static const SDL_Color C_WARN    { 240, 180, 60, 255 };
-static const SDL_Color C_ERR     { 235, 90, 80, 255 };
+// ThemeGallery-style palette (dark navy + flat accents)
+static const SDL_Color C_BG      { 11, 20, 36, 255 };   // #0b1424
+static const SDL_Color C_HDR     { 17, 29, 53, 255 };
+static const SDL_Color C_PANEL   { 22, 37, 65, 255 };   // #162541
+static const SDL_Color C_PANEL2  { 31, 50, 86, 255 };
+static const SDL_Color C_HI      { 52, 152, 219, 255 }; // #3498db
+static const SDL_Color C_TEXT    { 200, 210, 230, 255 }; // #c8d2e6
+static const SDL_Color C_DIM     { 125, 139, 171, 255 };
+static const SDL_Color C_OK      { 46, 204, 113, 255 }; // #2ecc71
+static const SDL_Color C_WARN    { 241, 196, 15, 255 }; // #f1c40f
+static const SDL_Color C_ERR     { 231, 76, 60, 255 };  // #e74c3c
 
 static void fill(SDL_Renderer* r, const SDL_Color& c, int x, int y, int w, int h) {
     SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
@@ -703,7 +957,7 @@ static void move_sel(int dx, int dy, int cols) {
         long np = (long)(ns / ROM_PAGE);
         if (np != a.rom_page) { a.rom_page = np; }
     } else if (a.screen == Screen::Settings) {
-        a.settings_sel = std::max(0, std::min(4, a.settings_sel + dy));
+        a.settings_sel = std::max(0, std::min(6, a.settings_sel + dy));
     } else if (a.screen == Screen::Keyboard) {
         // handled in keyboard code
     }
@@ -718,6 +972,8 @@ int main(int argc, char** argv) {
     a.cfg.load();
     a.api.server = a.cfg.server;
     a.api.token = a.cfg.token;
+    a.api.username = a.cfg.username;
+    a.api.password = a.cfg.password;
     a.es_map = load_es_map();
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_TIMER) != 0) {
@@ -736,18 +992,57 @@ int main(int argc, char** argv) {
 
     TRACE("exe_dir=%s\n", exe_dir().c_str());
     std::string fontdir = join(exe_dir(), "fonts");
-    a.f_title = TTF_OpenFont(join(fontdir, "Exo2-SemiBold.ttf").c_str(), 24);
-    a.f_body  = TTF_OpenFont(join(fontdir, "Exo2-Regular.ttf").c_str(), 17);
-    a.f_small = TTF_OpenFont(join(fontdir, "Exo2-Regular.ttf").c_str(), 13);
+    a.f_title = TTF_OpenFont(join(fontdir, "Exo2-SemiBold.ttf").c_str(), 30);
+    a.f_body  = TTF_OpenFont(join(fontdir, "Exo2-Regular.ttf").c_str(), 21);
+    a.f_small = TTF_OpenFont(join(fontdir, "Exo2-Regular.ttf").c_str(), 17);
     TRACE("fonts: title=%p body=%p small=%p err=%s\n", (void*)a.f_title, (void*)a.f_body, (void*)a.f_small, TTF_GetError());
     if (!a.f_body) { // fall back to anything
-        a.f_body = TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 17);
+        a.f_body = TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 21);
         a.f_title = a.f_body; a.f_small = a.f_body;
     }
 
     a.refresh_platforms();
 
     SDL_GameController* pad = nullptr;
+    // headless key injection for testing: SDL_TEST_KEYS="a@8,down@12,a@40"
+    static std::vector<std::pair<int, SDL_Keycode>> tkeys;
+    auto inject_keys = [&](int frame) {
+        if (tkeys.empty()) {
+            const char* tk = getenv("SDL_TEST_KEYS");
+            if (!tk) return;
+            std::string s(tk);
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t c = s.find(',', pos);
+                if (c == std::string::npos) c = s.size();
+                std::string item = s.substr(pos, c - pos);
+                size_t at = item.rfind('@');
+                if (at != std::string::npos) {
+                    std::string b = item.substr(0, at);
+                    SDL_Keycode k = SDLK_UNKNOWN;
+                    if (b == "a") k = SDLK_RETURN;
+                    else if (b == "b") k = SDLK_ESCAPE;
+                    else if (b == "x") k = SDLK_r;
+                    else if (b == "y") k = SDLK_TAB;
+                    else if (b == "up") k = SDLK_UP;
+                    else if (b == "down") k = SDLK_DOWN;
+                    else if (b == "left") k = SDLK_LEFT;
+                    else if (b == "right") k = SDLK_RIGHT;
+                    if (k != SDLK_UNKNOWN) tkeys.push_back({atoi(item.c_str() + at + 1), k});
+                }
+                pos = c + 1;
+            }
+        }
+        for (auto& kp : tkeys) {
+            if (kp.first == frame) {
+                SDL_Event ke{};
+                ke.type = SDL_KEYDOWN;
+                ke.key.keysym.sym = kp.second;
+                SDL_PushEvent(&ke);
+            }
+        }
+    };
+
     auto pump = [&](InputEdge& e, bool first) {
         e = {};
         SDL_Event ev;
@@ -894,9 +1189,14 @@ int main(int argc, char** argv) {
         if (e.b || e.start) {
             // commit
             if (a.kb_field == "server") a.cfg.server = a.kb_value;
+            else if (a.kb_field == "username") a.cfg.username = a.kb_value;
+            else if (a.kb_field == "password") a.cfg.password = a.kb_value;
             else if (a.kb_field == "token") a.cfg.token = a.kb_value;
             a.api.server = a.cfg.server;
             a.api.token = a.cfg.token;
+            a.api.username = a.cfg.username;
+            a.api.password = a.cfg.password;
+            a.api.invalidate_auth();   // re-login with the new credentials
             a.cfg.save();
             a.screen = a.prev_screen == Screen::Keyboard ? Screen::Settings : a.prev_screen;
             a.refresh_platforms();
@@ -920,6 +1220,8 @@ int main(int argc, char** argv) {
         }
         last = now;
 
+        static int mframe = 0;
+        inject_keys(++mframe);
         pump(e, first);
         first = false;
 
@@ -951,7 +1253,7 @@ int main(int argc, char** argv) {
                 a.prev_screen = Screen::Roms;
                 a.screen = Screen::Keyboard;
             }
-            if (e.b) { a.screen = Screen::Platforms; a.search_term.clear(); }
+            if (e.b) { a.screen = Screen::Platforms; a.search_term.clear(); a.load_cancel = true; }
             if (e.a && !a.roms.empty()) {
                 const Rom& r = a.roms[a.rom_sel];
                 if (!a.is_downloaded(r)) a.start_download(r);
@@ -969,10 +1271,12 @@ int main(int argc, char** argv) {
             if (e.a) {
                 switch (a.settings_sel) {
                     case 0: a.kb_field = "server"; a.kb_value = a.cfg.server; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
-                    case 1: a.kb_field = "token"; a.kb_value = a.cfg.token; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
-                    case 2: a.cfg.card = a.cfg.card == 1 ? 2 : 1; a.cfg.save(); break;
-                    case 3: a.hide_downloaded = false; a.search_term.clear(); a.refresh_platforms(); break;
-                    case 4: running = false; break;
+                    case 1: a.kb_field = "username"; a.kb_value = a.cfg.username; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
+                    case 2: a.kb_field = "password"; a.kb_value = a.cfg.password; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
+                    case 3: a.kb_field = "token"; a.kb_value = a.cfg.token; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
+                    case 4: a.cfg.card = a.cfg.card == 1 ? 2 : 1; a.cfg.save(); break;
+                    case 5: a.hide_downloaded = false; a.search_term.clear(); a.api.invalidate_auth(); a.refresh_platforms(); break;
+                    case 6: running = false; break;
                 }
             }
             if (e.b) { a.cfg.save(); a.screen = Screen::Platforms; }
@@ -988,31 +1292,59 @@ int main(int argc, char** argv) {
         }
         }
 
+        a.finish_rom_load();
+
         // ---- draw ----
         fill(a.ren, C_BG, 0, 0, a.W, a.H);
         switch (a.screen) {
         case Screen::Platforms: {
-            draw_text(a.ren, a.f_title, "RomM - Platforms", 16, 10, C_TEXT);
-            draw_text(a.ren, a.f_small, a.cfg.server + "   card: SD" + std::to_string(a.cfg.card),
-                      a.W - 16 - 380, 22, C_DIM);
-            int y0 = 46;
-            const int cw = (a.W - 24) / PLAT_COLS, ch = 118;
+            // header bar
+            fill(a.ren, C_HDR, 0, 0, a.W, 42);
+            fill(a.ren, C_HI, 0, 42, a.W, 2);
+            draw_text(a.ren, a.f_title, "RomM", 14, 6, C_TEXT);
+            draw_text(a.ren, a.f_small, "card: SD" + std::to_string(a.cfg.card), a.W - 150, 13, C_DIM);
+            int y0 = 52;
+            const int cw = (a.W - 24) / PLAT_COLS, ch = 112;
             for (size_t i = 0; i < a.platforms.size(); i++) {
                 int col = i % PLAT_COLS, row = i / PLAT_COLS;
                 int x = 12 + col * cw + 4, y = y0 + row * (ch + 6);
-                if (y > a.H) break;
+                if (y > a.H - 26) break;
                 bool sel = ((int)i == a.plat_sel);
-                fill(a.ren, sel ? C_HI : C_PANEL, x, y, cw - 8, ch);
-                if (sel) box(a.ren, C_TEXT, x, y, cw - 8, ch);
+                fill(a.ren, sel ? C_PANEL2 : C_PANEL, x, y, cw - 8, ch);
+                if (sel) { box(a.ren, C_HI, x, y, cw - 8, ch); box(a.ren, C_HI, x + 1, y + 1, cw - 10, ch - 2); }
                 const Platform& p = a.platforms[i];
-                // platform name (wrapped, clipped)
-                draw_text(a.ren, a.f_small, p.name, x + 8, y + 10, sel ? C_TEXT : C_DIM, nullptr, cw - 24);
+                // platform logo graphic, fitted into the tile
+                SDL_Surface* logo = a.get_logo(!p.fs_slug.empty() ? p.fs_slug : p.slug);
+                if (logo) {
+                    int bw = cw - 32, bh = ch - 46;
+                    int lw = logo->w, lh = logo->h;
+                    if (lw > 0 && lh > 0) {
+                        int s = std::min(bw * 256 / lw, bh * 256 / lh);   // scaled by 256
+                        int dw = lw * s / 256, dh = lh * s / 256;
+                        SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, logo);
+                        SDL_Rect dst{x + (cw - 8 - dw) / 2, y + 6 + (bh - dh) / 2, dw, dh};
+                        SDL_RenderCopy(a.ren, t, nullptr, &dst);
+                        SDL_DestroyTexture(t);
+                    }
+                } else {
+                    // fallback: initials block
+                    std::string ini;
+                    for (char c : p.name) if (isalpha((unsigned char)c)) ini += (char)toupper((unsigned char)c);
+                    if (ini.size() > 2) ini = ini.substr(0, 2);
+                    if (ini.empty()) ini = "??";
+                    int bx = x + (cw - 8) / 2 - 26, by = y + 8;
+                    fill(a.ren, sel ? C_HI : C_PANEL2, bx, by, 52, 52);
+                    draw_text(a.ren, a.f_title, ini, bx + 8, by + 9, C_TEXT);
+                }
+                // name (clipped) + rom count
+                draw_text(a.ren, a.f_small, p.name, x + 6, y + ch - 34, sel ? C_TEXT : C_DIM, nullptr, cw - 20);
                 char cnt[32]; snprintf(cnt, sizeof cnt, "%ld roms", p.rom_count);
-                draw_text(a.ren, a.f_small, cnt, x + 8, y + ch - 28, sel ? C_TEXT : C_WARN);
+                draw_text(a.ren, a.f_small, cnt, x + 6, y + ch - 17, sel ? C_OK : C_WARN);
             }
             if (a.platforms.empty())
                 draw_text_center(a.ren, a.f_body, a.status_line.empty() ? "No platforms" : a.status_line, a.W / 2, a.H / 2, C_DIM);
-            draw_text(a.ren, a.f_small, "A: open   X: refresh   Y: settings", 16, a.H - 24, C_DIM);
+            fill(a.ren, C_HDR, 0, a.H - 26, a.W, 26);
+            draw_text(a.ren, a.f_small, "A: open   X: refresh   Y: settings", 14, a.H - 21, C_DIM);
             break;
         }
         case Screen::Roms: {
@@ -1023,6 +1355,13 @@ int main(int argc, char** argv) {
             draw_text(a.ren, a.f_small, pg, a.W - 160, 16, C_DIM);
             if (!a.search_term.empty())
                 draw_text(a.ren, a.f_small, "search: " + a.search_term, 300, 16, C_WARN);
+
+            if (a.loading.load() && a.roms.empty()) {
+                fill(a.ren, C_BG, 0, 46, a.W, a.H - 46);
+                draw_text_center(a.ren, a.f_body, "Loading " + p.name + "...", a.W / 2, a.H / 2 - 20, C_TEXT);
+                draw_text_center(a.ren, a.f_small, "B: back", a.W / 2, a.H / 2 + 14, C_DIM);
+                break;
+            }
 
             const int cw = (a.W - 20) / ROM_COLS;
             const int chh = (a.H - 46 - 66) / ROM_ROWS;
@@ -1105,23 +1444,26 @@ int main(int argc, char** argv) {
         }
         case Screen::Settings: {
             draw_text(a.ren, a.f_title, "Settings", 16, 10, C_TEXT);
-            const char* labels[] = {"Server URL", "API token", "Roms storage", "Reconnect", "Exit"};
+            const char* labels[] = {"Server URL", "Username", "Password", "API token", "Roms storage", "Reconnect", "Exit"};
             std::string tok = a.cfg.token;
             if (tok.size() > 14) tok = tok.substr(0, 10) + "..." + tok.substr(tok.size() - 4);
+            bool user_auth = !a.cfg.username.empty() && !a.cfg.password.empty();
             std::vector<std::string> values = {
                 a.cfg.server,
-                tok,
+                a.cfg.username.empty() ? "(empty = use API token)" : a.cfg.username,
+                a.cfg.password.empty() ? "(empty)" : std::string(a.cfg.password.size(), '*'),
+                tok.empty() ? "(empty)" : tok,
                 std::string(a.cfg.card == 1 ? "SD1  " + a.cfg.base1 : "SD2  " + a.cfg.base2),
-                "reload platforms from server",
+                std::string("reload platforms (auth: ") + (user_auth ? "user login" : (a.cfg.token.empty() ? "none" : "api token")) + ")",
                 "quit app"
             };
-            for (int i = 0; i < 5; i++) {
-                int y = 56 + i * 64;
+            for (int i = 0; i < 7; i++) {
+                int y = 50 + i * 56;
                 bool sel = i == a.settings_sel;
-                fill(a.ren, sel ? C_HI : C_PANEL, 16, y, a.W - 32, 56);
-                if (sel) box(a.ren, C_TEXT, 16, y, a.W - 32, 56);
-                draw_text(a.ren, a.f_body, labels[i], 28, y + 6, C_TEXT);
-                draw_text(a.ren, a.f_small, values[i], 28, y + 32, sel ? C_TEXT : C_DIM, nullptr, a.W - 60);
+                fill(a.ren, sel ? C_HI : C_PANEL, 16, y, a.W - 32, 52);
+                if (sel) box(a.ren, C_TEXT, 16, y, a.W - 32, 52);
+                draw_text(a.ren, a.f_body, labels[i], 28, y + 2, C_TEXT);
+                draw_text(a.ren, a.f_small, values[i], 28, y + 28, sel ? C_TEXT : C_DIM, nullptr, a.W - 60);
                 (void)labels;
             }
             draw_text(a.ren, a.f_small, "A: select/apply   B: back", 16, a.H - 24, C_DIM);

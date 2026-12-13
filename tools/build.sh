@@ -9,7 +9,7 @@ OUT=package/RomMDownloader
 SR=src/main.cpp
 
 rm -rf "$OUT"
-mkdir -p "$OUT/lib" "$OUT/fonts" "$OUT/cache"
+mkdir -p "$OUT/lib" "$OUT/fonts" "$OUT/cache" "$OUT/logos"
 
 SYSROOT_ABS="$PWD/$SYSROOT"
 
@@ -32,6 +32,14 @@ clang++ --target=aarch64-linux-gnu --sysroot="$SYSROOT" -fuse-ld=lld \
 
 llvm-strip "$OUT/RomMDownloader"
 
+# platform logo graphics (converted from reference code/logos/*.svg by
+# tools/make-logos.sh; regenerate with: rsvg-convert -w 256 -h 256 each svg)
+if compgen -G "assets/logos/*.png" > /dev/null; then
+    cp assets/logos/*.png "$OUT/logos/"
+else
+    echo "WARNING: assets/logos/*.png missing - platform tiles will use initials"
+fi
+
 # fonts from the reference app
 cp "reference code/ThemeGallery/fonts/Exo2-Regular.ttf" \
    "reference code/ThemeGallery/fonts/Exo2-SemiBold.ttf" \
@@ -46,14 +54,23 @@ done
 # dedupe: keep only versioned sonames
 (cd "$OUT/lib" && for f in *.so; do [ -e "${f%%.*}.so." ] || true; done)
 
-# launcher script
+# launcher script (self-healing: restores exec bits, logs every run so a
+# failed launch on the handheld can be diagnosed from RomMDownloader.log)
 cat > package/RomMDownloader.sh <<'EOF'
 #!/bin/bash
 # RomMDownloader launcher for dArkOS / R36S
 DIR="$(cd "$(dirname "$0")" && pwd)"
-export LD_LIBRARY_PATH="$DIR/RomMDownloader/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-cd "$DIR/RomMDownloader" || exit 1
-exec ./RomMDownloader "$@"
+APP="$DIR/RomMDownloader"
+LOG="$APP/RomMDownloader.log"
+chmod +x "$APP/RomMDownloader" 2>/dev/null
+chmod +x "$0" 2>/dev/null
+export LD_LIBRARY_PATH="$APP/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cd "$APP" || { echo "$(date): cd $APP failed" >> "$LOG" 2>&1; exit 1; }
+{
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S') launch ==="
+  ./RomMDownloader "$@"
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S') exit code $? ==="
+} >> "$LOG" 2>&1
 EOF
 chmod +x package/RomMDownloader.sh "$OUT/RomMDownloader"
 

@@ -13,3 +13,8 @@ qemu_*.core
 # local editor/tooling
 .unsloth_attachments/
 .DS_Store
+
+# local reference material (not part of the build; generated logos live in assets/logos)
+"reference code/"
+reference code/
+vendor/
