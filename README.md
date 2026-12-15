@@ -54,7 +54,7 @@ SDL_TEST_SHOT=/tmp/shot.png:8 SDL_VIDEODRIVER=dummy \
 
 ## TODO
 1. Rom uploads
-2. Better theming
+2. ~~Better theming~~
 3. Save game backups
 
 ## Layout
