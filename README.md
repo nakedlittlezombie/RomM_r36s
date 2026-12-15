@@ -13,17 +13,20 @@ right folder on the console's SD card(s).
 - Supports the second SD card mount (`/roms` = SD1, `/roms2` = SD2) — pick the active card in Settings
 - Settings screen with an on-screen keyboard for server URL / API token; config persists to `romm.cfg`
 - Bundled libs + fonts (PortMaster-style packaging), no installs needed on the device
+- Light/dark theme switch in Settings (warm Material-3-style palette); Space Grotesk /
+  Commissioner / Space Mono fonts bundled under OFL
 
 ## Controls
 | Button | Action |
 |---|---|
-| D-pad / stick | navigate |
-| A | open platform / ROM / start download |
-| B | back |
-| X | refresh list / toggle "hide owned" |
-| Y | settings |
-| L / R | page through ROM list |
-| Start+Select | cancel download |
+| D-pad / stick | navigate (library: up/down = ROM, left/right = platform rail) |
+| A | library: download ROM · platforms: open · settings: edit/toggle row · keyboard: type |
+| B | back (library → platforms; keyboard: accept & back) |
+| X | library: toggle "hide owned" · platforms: refresh · keyboard: backspace |
+| Y | library: search · platforms/settings: open settings |
+| L / R | library: page ROM list by 8 · settings: cycle value (SD card, theme) |
+| Select | cancel the active download |
+| Start | quit |
 
 ## Building (cross-compile on any Linux x86_64 box)
 ```sh
@@ -59,4 +62,5 @@ SDL_TEST_SHOT=/tmp/shot.png:8 SDL_VIDEODRIVER=dummy \
 - `src/json.hpp`, `src/zip.hpp` — minimal JSON parser and zip extractor (zlib)
 - `tools/fetch-sysroot.sh` — fetch + extract the bullseye arm64 sysroot
 - `tools/build.sh` — compile, strip, bundle libs/fonts, emit PortMaster-style zip
-- `reference code/` — ThemeGallery app used as packaging/UI reference (fonts are reused)
+- `assets/fonts/` — bundled OFL fonts (Space Grotesk, Commissioner, Space Mono)
+- `reference code/` — ThemeGallery app used as packaging reference

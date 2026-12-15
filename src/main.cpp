@@ -13,7 +13,9 @@
 #include <curl/curl.h>
 
 #include <cctype>
+#include <cmath>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <algorithm>
 #include <map>
@@ -110,6 +112,7 @@ struct Config {
     std::string username;               // user auth: when set (with password) a JWT
     std::string password;               // is fetched from the server instead of `token`
     int card = 1;                       // 1 = /roms, 2 = /roms2
+    int theme = 0;                      // 0 = dark, 1 = light
     std::string base1 = "/roms";
     std::string base2 = "/roms2";
 
@@ -130,6 +133,7 @@ struct Config {
             else if (k == "username") username = v;
             else if (k == "password") password = v;
             else if (k == "card") card = atoi(v.c_str());
+            else if (k == "theme") theme = atoi(v.c_str());
             else if (k == "base1") base1 = v;
             else if (k == "base2") base2 = v;
         }
@@ -148,6 +152,7 @@ struct Config {
           << "username=" << username << "\n"
           << "password=" << password << "\n"
           << "card=" << card << "\n"
+          << "theme=" << theme << "\n"
           << "base1=" << base1 << "\n"
           << "base2=" << base2 << "\n";
     }
@@ -226,6 +231,30 @@ static std::string strip_trailing_tags(std::string s) {
     return s.empty() ? orig : s;
 }
 
+// Pull a region tag out of a rom filename: "Chrono Trigger (USA) (En,Fr)"
+// -> "USA". Scans parenthesised groups, splits on commas, returns the first
+// token matching a known region. Empty string when none found.
+static std::string region_of(const std::string& name) {
+    static const char* known[] = {
+        "USA", "Europe", "Japan", "World", "Australia", "Germany", "France",
+        "Spain", "Italy", "Sweden", "Netherlands", "Korea", "Asia", "Canada",
+        "Brazil", "China", "Demo", "Beta", "Unl", "Proto",
+    };
+    size_t i = 0;
+    while ((i = name.find('(', i)) != std::string::npos) {
+        size_t j = name.find(')', i);
+        if (j == std::string::npos) break;
+        std::string group = name.substr(i + 1, j - i - 1);
+        i = j + 1;
+        for (const auto& tok : split(group, ',')) {
+            std::string t = trim(tok);
+            for (const char* k : known)
+                if (t == k) return t;
+        }
+    }
+    return "";
+}
+
 // epoch millis -> EmulationStation <releasedate> format (YYYYMMDDT000000)
 static std::string fmt_releasedate(long long ms) {
     if (ms <= 0) return "";
@@ -247,6 +276,7 @@ public:
     std::string username;    // user auth: when set (with password), a JWT is
     std::string password;    // fetched via POST /api/token and used instead
     std::string auth_err;    // last login failure reason, for display
+    std::atomic<bool> online{false};   // last GET reached the server (any HTTP status)
 
     RommClient() { curl_global_init(CURL_GLOBAL_DEFAULT); }
     ~RommClient() { curl_global_cleanup(); }
@@ -314,6 +344,7 @@ public:
             curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
             CURLcode rc = curl_easy_perform(c);
             curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+            online = (rc == CURLE_OK);
             TRACE("get %s -> rc=%d http=%ld body=%zu\n", url.c_str(), (int)rc, http, body.size());
             curl_slist_free_all(hdr);
             curl_easy_cleanup(c);
@@ -355,8 +386,14 @@ private:
     bool login_locked(std::string& err) {
         const char* paths[] = { "/api/token", "/api/auth/token" };
         for (const char* path : paths) {
+            // RomM 5.x bakes only the *requested* scopes into the JWT; a
+            // password-grant login without them yields a token that
+            // authenticates but matches zero of the user's scopes, so every
+            // scoped route answers 403 "Forbidden". Ask for exactly the read
+            // scopes this client uses; older servers ignore the field.
             std::string form = "grant_type=password&username=" + urlenc(username)
-                             + "&password=" + urlenc(password);
+                             + "&password=" + urlenc(password)
+                             + "&scope=platforms.read+roms.read";
             std::string body;
             long http = 0;
             CURL* c = curl_easy_init();
@@ -380,7 +417,9 @@ private:
             curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
             curl_slist_free_all(hdr);
             curl_easy_cleanup(c);
-            TRACE("login %s -> rc=%d http=%ld body=%s\n", path, (int)rc, http, body.c_str());
+            // body deliberately not logged on the success path: it carries
+            // the JWT, and ROMM_DEBUG logs land on the handheld's disk.
+            TRACE("login %s -> rc=%d http=%ld\n", path, (int)rc, http);
             if (rc != CURLE_OK) { err = curl_easy_strerror(rc); return false; }
             if (http == 404) continue;   // endpoint moved; try the next path
             if (http >= 400) {
@@ -721,6 +760,7 @@ struct App {
 
     std::string status_line;
     std::string error_msg;
+    Uint32 toast_until = 0;             // status_line shown as a toast until this tick
 
     // cover cache: server path -> surface (owned), keyed by rom id string
     std::map<std::string, SDL_Surface*> covers;
@@ -769,7 +809,8 @@ struct App {
 
     SDL_Window* win = nullptr;
     SDL_Renderer* ren = nullptr;
-    TTF_Font *f_title = nullptr, *f_body = nullptr, *f_small = nullptr;
+    TTF_Font *f_brand = nullptr, *f_h1 = nullptr, *f_row = nullptr,
+             *f_lbl = nullptr, *f_body = nullptr, *f_mono = nullptr;
     int W = 640, H = 480;
 
     // ---- destinations -------------------------------------------------
@@ -1160,17 +1201,50 @@ static App g_app;
 
 // ---------------------------------------------------------------- render ---
 
-// ThemeGallery-style palette (dark navy + flat accents)
-static const SDL_Color C_BG      { 11, 20, 36, 255 };   // #0b1424
-static const SDL_Color C_HDR     { 17, 29, 53, 255 };
-static const SDL_Color C_PANEL   { 22, 37, 65, 255 };   // #162541
-static const SDL_Color C_PANEL2  { 31, 50, 86, 255 };
-static const SDL_Color C_HI      { 52, 152, 219, 255 }; // #3498db
-static const SDL_Color C_TEXT    { 200, 210, 230, 255 }; // #c8d2e6
-static const SDL_Color C_DIM     { 125, 139, 171, 255 };
-static const SDL_Color C_OK      { 46, 204, 113, 255 }; // #2ecc71
-static const SDL_Color C_WARN    { 241, 196, 15, 255 }; // #f1c40f
-static const SDL_Color C_ERR     { 231, 76, 60, 255 };  // #e74c3c
+// ----------------------------------------------------------------- theme ---
+
+// Stitch design tokens (Material 3 style). Dark is the default; Settings can
+// switch to the light palette. Field order matches the initialisers below.
+struct Theme {
+    SDL_Color bg, surface, s_lowest, s_low, s_cont, s_high, s_highest,
+        s_bright, s_variant;
+    SDL_Color on_surface, on_surface_var, outline, outline_var;
+    SDL_Color primary, on_primary, primary_c, on_primary_c;
+    SDL_Color secondary, on_secondary, secondary_c, on_secondary_c;
+    SDL_Color tertiary, on_tertiary, tertiary_c, on_tertiary_c;
+    SDL_Color error, error_c, on_error, on_error_c;
+    SDL_Color inv_surface, inv_on_surface, inv_primary;
+};
+
+static SDL_Color hx(const char* s) {
+    unsigned v = (unsigned)strtoul(s + 1, nullptr, 16);
+    return SDL_Color{ (Uint8)(v >> 16), (Uint8)(v >> 8), (Uint8)v, 255 };
+}
+
+static const Theme th_dark = {
+    hx("#1C1815"), hx("#1C1815"), hx("#14110E"), hx("#241F1B"), hx("#2C2621"),
+      hx("#37302A"), hx("#423A33"), hx("#342E29"), hx("#423A33"),
+      hx("#F3EDE1"), hx("#C9BFB0"), hx("#948A7C"), hx("#4D443C"),
+      hx("#FFB3B1"), hx("#680011"), hx("#C81E32"), hx("#FFFFFF"),
+      hx("#FFB77D"), hx("#4D2600"), hx("#904D00"), hx("#FFDCC3"),
+      hx("#81D2EC"), hx("#003642"), hx("#005668"), hx("#DBF5FF"),
+      hx("#FFB4AB"), hx("#93000A"), hx("#690005"), hx("#FFDAD6"),
+      hx("#F3EDE1"), hx("#231D19"), hx("#A10020")
+};
+
+static const Theme th_light = {
+    hx("#FAF6EE"), hx("#FAF6EE"), hx("#FFFFFF"), hx("#F3EDE1"), hx("#ECE4D6"),
+      hx("#E3DAC9"), hx("#D8CEBB"), hx("#FFFDF9"), hx("#E6DEC9"),
+      hx("#231D19"), hx("#5C5349"), hx("#7A7064"), hx("#D0C6B4"),
+      hx("#A10020"), hx("#FFFFFF"), hx("#C81E32"), hx("#FFFFFF"),
+      hx("#904D00"), hx("#FFFFFF"), hx("#FFDCC3"), hx("#4D2600"),
+      hx("#005668"), hx("#FFFFFF"), hx("#DBF5FF"), hx("#003642"),
+      hx("#BA1A1A"), hx("#FFDAD6"), hx("#FFFFFF"), hx("#93000A"),
+      hx("#231D19"), hx("#FAF6EE"), hx("#FFB3B1")
+};
+
+static Theme T = th_dark;
+static void apply_theme(int light) { T = light ? th_light : th_dark; }
 
 static void fill(SDL_Renderer* r, const SDL_Color& c, int x, int y, int w, int h) {
     SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
@@ -1181,6 +1255,48 @@ static void box(SDL_Renderer* r, const SDL_Color& c, int x, int y, int w, int h)
     SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
     SDL_Rect rc{x, y, w, h};
     SDL_RenderDrawRect(r, &rc);
+}
+
+// Rounded-rectangle fill: per-row horizontal inset follows a circle of the
+// given radius; rows whose inset would close the row entirely are skipped.
+static void rfill(SDL_Renderer* r, const SDL_Color& c, int x, int y, int w, int h, int rad) {
+    if (w <= 0 || h <= 0) return;
+    if (rad < 2) { fill(r, c, x, y, w, h); return; }
+    if (rad > h / 2) rad = h / 2;
+    float r2 = (float)rad * rad;
+    for (int i = 0; i < h; i++) {
+        int t = std::min(i, h - 1 - i);
+        float dy = rad - t;
+        float dx = dy >= rad ? 0.f : std::sqrt(r2 - dy * dy);
+        int inset = (int)std::ceil(rad - dx);
+        if (inset * 2 >= w) continue;
+        fill(r, c, x + inset, y + i, w - 2 * inset, 1);
+    }
+}
+
+// Rounded-rectangle outline (1px): per-row side segments plus straight
+// top/bottom lines inset by the corner radius.
+static void rbox(SDL_Renderer* r, const SDL_Color& c, int x, int y, int w, int h, int rad) {
+    if (w <= 1 || h <= 1 || rad < 2) { box(r, c, x, y, w, h); return; }
+    if (rad > h / 2) rad = h / 2;
+    float r2 = (float)rad * rad;
+    for (int i = 1; i < h - 1; i++) {
+        int t = std::min(i, h - 1 - i);
+        float dy = rad - t;
+        float dx = dy >= rad ? 0.f : std::sqrt(r2 - dy * dy);
+        int inset = (int)std::ceil(rad - dx);
+        if (inset * 2 >= w) continue;
+        fill(r, c, x + inset, y + i, 1, 1);
+        fill(r, c, x + w - 1 - inset, y + i, 1, 1);
+    }
+    int span = w - 1 - 2 * rad;
+    if (span > 0) {
+        fill(r, c, x + rad, y, span, 1);
+        fill(r, c, x + rad, y + h - 1, span, 1);
+    } else {
+        fill(r, c, x + 1, y, w - 2, 1);
+        fill(r, c, x + 1, y + h - 1, w - 2, 1);
+    }
 }
 
 static SDL_Texture* text_tex(SDL_Renderer* r, TTF_Font* f, const std::string& s, const SDL_Color& c) {
@@ -1223,10 +1339,34 @@ static void draw_text_center(SDL_Renderer* r, TTF_Font* f, const std::string& s,
     draw_text(r, f, s, cx - w / 2, y, c);
 }
 
-static void draw_progress(SDL_Renderer* r, int x, int y, int w, int h, float frac, const SDL_Color& fg) {
-    fill(r, C_PANEL, x, y, w, h);
-    box(r, C_DIM, x, y, w, h);
-    fill(r, fg, x + 2, y + 2, (int)((w - 4) * std::min(1.0f, std::max(0.0f, frac))), h - 4);
+// Gamepad brand glyph (22x14): rounded primary body with the d-pad cross and
+// two button dots cut out in the background color.
+static void draw_brand(SDL_Renderer* r, int x, int y) {
+    rfill(r, T.primary, x, y + 2, 22, 12, 5);
+    fill(r, T.bg, x + 4, y + 7, 8, 2);                  // d-pad horizontal bar
+    fill(r, T.bg, x + 7, y + 4, 2, 8);                  // d-pad vertical bar
+    fill(r, T.bg, x + 15, y + 6, 2, 2);                 // buttons
+    fill(r, T.bg, x + 18, y + 9, 2, 2);
+}
+
+// Download glyph (10x12): shaft, arrowhead, base bar.
+static void draw_dl_icon(SDL_Renderer* r, const SDL_Color& c, int x, int y) {
+    fill(r, c, x + 4, y, 2, 5);                                          // shaft
+    for (int i = 0; i < 4; i++) fill(r, c, x + i, y + 5 + i, 10 - 2 * i, 1);  // arrowhead
+    fill(r, c, x + 1, y + 10, 8, 2);                                      // base
+}
+
+// Storage badge text ("SD1 /roms · 28.4 GB") from statvfs on the target base.
+static std::string sd_label() {
+    const App& a = g_app;
+    struct statvfs st;
+    char buf[80];
+    if (statvfs(a.cfg.base().c_str(), &st) == 0 && st.f_blocks > 0) {
+        double free_gb = (double)st.f_bfree * st.f_frsize / (1024.0 * 1024.0 * 1024.0);
+        snprintf(buf, sizeof buf, "SD%d %s · %.1f GB", a.cfg.card, a.cfg.base().c_str(), free_gb);
+        return buf;
+    }
+    return "SD" + std::to_string(a.cfg.card) + " " + a.cfg.base();
 }
 
 
@@ -1244,56 +1384,65 @@ struct InputEdge {
 
 // ------------------------------------------------------------------ ui ----- 
 
-static const int ROM_COLS = 5, ROM_ROWS = 2;
-static const int ROM_PAGE = ROM_COLS * ROM_ROWS;
-static const int PLAT_COLS = 4;
-static const int LIST_ROW_H = 26;
+static const int PLAT_COLS = 6;
+static const int ROW_H = 40, ROW_PITCH = 44, ROWS_VISIBLE = 8;
+static const int SETTINGS_ROWS = 8;
+// On-screen keyboard layout: four 10-key rows plus a full-width space bar.
+static const char* OSK_ROWS[] = { "1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm./-", " " };
 
-// Wrap text to roughly max_chars per line on word boundaries (for the
-// rom detail panel). Newlines/tabs are treated as spaces.
-static std::vector<std::string> wrap_text(const std::string& s, int max_chars) {
+// Pixel-width word wrap measured with TTF_SizeUTF8. Words wider than the
+// box are hard-split character by character. Truncates at max_lines with an
+// ellipsis appended to the last line (callers clip the remainder).
+static std::vector<std::string> wrap_px(TTF_Font* f, const std::string& s, int max_w, int max_lines = 99) {
     std::vector<std::string> out;
+    if (!f || max_w <= 0) return out;
+    auto width = [&](const std::string& t) { int w = 0; TTF_SizeUTF8(f, t.c_str(), &w, nullptr); return w; };
     std::istringstream iss(s);
     std::string word, line;
     while (iss >> word) {
+        while (width(word) > max_w) {           // hard-split an over-wide word
+            std::string cut;
+            size_t n = 0;
+            for (char c : word) {
+                if (width(cut + c) > max_w) break;
+                cut += c; n++;
+            }
+            if (n == 0) { n = 1; cut = word.substr(0, 1); }
+            if (!line.empty() && width(line + " " + cut) <= max_w) line += " " + cut;
+            else { if (!line.empty()) out.push_back(line); line = cut; }
+            word = word.substr(n);
+            if (out.size() > 200) return out;   // safety cap on huge descriptions
+        }
         if (line.empty()) line = word;
-        else if ((int)line.size() + 1 + (int)word.size() <= max_chars) line += " " + word;
+        else if (width(line + " " + word) <= max_w) line += " " + word;
         else { out.push_back(line); line = word; }
-        if (out.size() > 80) break;   // safety cap on huge descriptions
+        if (out.size() > 200) break;
     }
     if (!line.empty()) out.push_back(line);
+    if ((int)out.size() > max_lines) {
+        if (max_lines <= 0) { out.clear(); return out; }
+        out.resize(max_lines);
+        out.back() += "...";
+    }
     return out;
 }
 
-static void page_roms(int dir) {
-    long pages = std::max(1L, (long)((g_app.roms.size() + ROM_PAGE - 1) / ROM_PAGE));
-    g_app.rom_page = std::max(0L, std::min(g_app.rom_page + dir, pages - 1));
-    g_app.rom_sel = (int)(g_app.rom_page * ROM_PAGE);
-}
-
-static void move_sel(int dx, int dy, int cols) {
+static void move_sel(int dx, int dy) {
     App& a = g_app;
     if (a.screen == Screen::Platforms) {
+        if (a.platforms.empty()) return;
         int rows = (int)((a.platforms.size() + PLAT_COLS - 1) / PLAT_COLS);
-        if (rows == 0) return;
         int col = a.plat_sel % PLAT_COLS, row = a.plat_sel / PLAT_COLS;
         col = std::max(0, std::min(PLAT_COLS - 1, col + dx));
         row = std::max(0, std::min(rows - 1, row + dy));
         a.plat_sel = std::min(row * PLAT_COLS + col, (int)a.platforms.size() - 1);
     } else if (a.screen == Screen::Roms) {
-        if ((int)a.roms.size() == 0) return;
-        int col = a.rom_sel % ROM_COLS, row = a.rom_sel / ROM_COLS;
-        col = std::max(0, std::min(ROM_COLS - 1, col + dx));
-        row = std::max(0, std::min(ROM_ROWS - 1, row + dy));
-        int ns = std::min(row * ROM_COLS + col, (int)a.roms.size() - 1);
-        a.rom_sel = ns;
-        long np = (long)(ns / ROM_PAGE);
-        if (np != a.rom_page) { a.rom_page = np; }
+        if (a.roms.empty()) return;
+        a.rom_sel = std::max(0, std::min((int)a.roms.size() - 1, a.rom_sel + dy));
     } else if (a.screen == Screen::Settings) {
-        a.settings_sel = std::max(0, std::min(6, a.settings_sel + dy));
-    } else if (a.screen == Screen::Keyboard) {
-        // handled in keyboard code
+        a.settings_sel = std::max(0, std::min(SETTINGS_ROWS - 1, a.settings_sel + dy));
     }
+    // Keyboard / Error: handled by their own input code
 }
 
 int main(int argc, char** argv) {
@@ -1303,6 +1452,7 @@ int main(int argc, char** argv) {
         if (s == "--headless" && !getenv("SDL_VIDEODRIVER")) setenv("SDL_VIDEODRIVER", "dummy", 1);
     }
     a.cfg.load();
+    apply_theme(a.cfg.theme == 1);
     a.api.server = a.cfg.server;
     a.api.token = a.cfg.token;
     a.api.username = a.cfg.username;
@@ -1325,16 +1475,27 @@ int main(int argc, char** argv) {
 
     TRACE("exe_dir=%s\n", exe_dir().c_str());
     std::string fontdir = join(exe_dir(), "fonts");
-    a.f_title = TTF_OpenFont(join(fontdir, "Exo2-SemiBold.ttf").c_str(), 30);
-    a.f_body  = TTF_OpenFont(join(fontdir, "Exo2-Regular.ttf").c_str(), 21);
-    a.f_small = TTF_OpenFont(join(fontdir, "Exo2-Regular.ttf").c_str(), 17);
-    TRACE("fonts: title=%p body=%p small=%p err=%s\n", (void*)a.f_title, (void*)a.f_body, (void*)a.f_small, TTF_GetError());
-    if (!a.f_body) { // fall back to anything
-        a.f_body = TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 21);
-        a.f_title = a.f_body; a.f_small = a.f_body;
+    a.f_brand = TTF_OpenFont(join(fontdir, "SpaceGrotesk-Bold.ttf").c_str(), 16);
+    a.f_h1    = TTF_OpenFont(join(fontdir, "SpaceGrotesk-Bold.ttf").c_str(), 18);
+    a.f_row   = TTF_OpenFont(join(fontdir, "Commissioner-SemiBold.ttf").c_str(), 16);
+    a.f_lbl   = TTF_OpenFont(join(fontdir, "Commissioner-SemiBold.ttf").c_str(), 12);
+    a.f_body  = TTF_OpenFont(join(fontdir, "Commissioner-Regular.ttf").c_str(), 13);
+    a.f_mono  = TTF_OpenFont(join(fontdir, "SpaceMono-Regular.ttf").c_str(), 11);
+    TRACE("fonts: brand=%p h1=%p row=%p lbl=%p body=%p mono=%p err=%s\n",
+          (void*)a.f_brand, (void*)a.f_h1, (void*)a.f_row, (void*)a.f_lbl,
+          (void*)a.f_body, (void*)a.f_mono, TTF_GetError());
+    if (!a.f_brand || !a.f_h1 || !a.f_row || !a.f_lbl || !a.f_body || !a.f_mono) {
+        // fall back to anything on the system
+        a.f_brand = a.f_h1 = a.f_row = a.f_lbl =
+            TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 16);
+        a.f_body = TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 12);
+        a.f_mono = TTF_OpenFont("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 11);
+        TRACE("fonts: using DejaVu fallback (%s)\n", TTF_GetError());
     }
 
     a.refresh_platforms();
+    // library is home: open the first platform's rom list right away
+    if (!a.platforms.empty()) { a.screen = Screen::Roms; a.refresh_roms(); }
 
     SDL_GameController* pad = nullptr;
     int dbg_keys = 0, dbg_btns = 0;
@@ -1486,86 +1647,141 @@ int main(int argc, char** argv) {
         }
     };
 
-    // keyboard screen state
-    static const char* KB_ROWS[] = {
-        "abcdefghijklmnopqrstuvwxyz",
-        "0123456789",
-        "-_.:/ ?"
-    };
     int kb_x = 0, kb_y = 0;
 
-    auto draw_kb = [&](SDL_Renderer* r) {
-        fill(r, C_BG, 0, 0, a.W, a.H);
-        draw_text(r, a.f_title, "Edit: " + a.kb_field, 20, 14, C_TEXT);
-        // value box
-        fill(r, C_PANEL, 16, 50, a.W - 32, 40);
-        box(r, C_HI, 16, 50, a.W - 32, 40);
-        std::string shown = a.kb_value;
-        if (shown.size() > 40) shown = "..." + shown.substr(shown.size() - 40);
-        draw_text(r, a.f_small, shown, 24, 62, C_TEXT);
-        // keys
-        int kx = 24, ky = 110;
-        int row = 0;
-        for (const char* rstr : KB_ROWS) {
-            int cx = 24;
-            for (const char* c = rstr; *c; c++) {
-                bool selrow = (row == kb_y);
-                bool sel = selrow && ((int)(c - rstr) == kb_x);
-                fill(r, sel ? C_HI : C_PANEL, cx, ky, 44, 44);
-                if (sel) box(r, C_TEXT, cx, ky, 44, 44);
-                std::string s(1, *c);
-                draw_text_center(r, a.f_body, s, cx + 22, ky + 12, sel ? C_TEXT : (selrow ? C_TEXT : C_DIM));
-                cx += 50;
-            }
-            ky += 52;
-            row++;
+    // ---- shared chrome -----------------------------------------------------
+    // Compact 36px header for the platform grid and settings screens.
+    auto draw_header_compact = [&](SDL_Renderer* r, const std::string& crumb) {
+        fill(r, T.bg, 0, 0, a.W, 36);
+        draw_brand(r, 12, 4);
+        draw_text(r, a.f_brand, "RomM", 40, 3, T.on_surface);
+        if (!crumb.empty())
+            draw_text(r, a.f_mono, "/ " + crumb, 92, 9, T.on_surface_var, nullptr, 300);
+        fill(r, T.outline_var, 0, 35, a.W, 1);
+    };
+
+    // Platform chip rail inside the library header (y 32..52): up to 5
+    // platform chips centered on plat_sel, then search / hide chips and a
+    // right-aligned page counter.
+    auto draw_rail = [&](SDL_Renderer* r) {
+        const int y = 32, h = 20, gap = 6;
+        int n = (int)a.platforms.size();
+        int start = std::max(0, std::min(a.plat_sel - 2, std::max(0, n - 5)));
+        int x = 12;
+        for (int i = start; i < n && x < 430; i++) {
+            const Platform& p = a.platforms[i];
+            std::string label = p.name + " · " + std::to_string(p.rom_count);
+            int tw = 0; TTF_SizeUTF8(a.f_mono, label.c_str(), &tw, nullptr);
+            int cw2 = tw + 16;
+            bool sel = (i == a.plat_sel);
+            rfill(r, sel ? T.on_surface : T.s_cont, x, y, cw2, h, h / 2);
+            if (!sel) rbox(r, T.outline_var, x, y, cw2, h, h / 2);
+            draw_text(r, a.f_mono, label, x + 8, y + 4, sel ? T.bg : T.on_surface, nullptr, cw2 - 16);
+            x += cw2 + gap;
         }
-        // action keys
-        fill(r, C_PANEL, 24, ky, 90, 44);
-        draw_text_center(r, a.f_small, "SPACE", 24 + 45, ky + 14, C_TEXT);
-        fill(r, C_PANEL, 124, ky, 90, 44);
-        draw_text_center(r, a.f_small, "DEL", 124 + 45, ky + 14, C_WARN);
-        fill(r, C_PANEL, 224, ky, 110, 44);
-        draw_text_center(r, a.f_small, "DONE", 224 + 55, ky + 14, C_OK);
-        int rows_n = 3, cols_max = 26;
-        draw_text(r, a.f_small, "A: type   B: done   dpad: move", 24, ky + 56, C_DIM);
-        (void)rows_n; (void)cols_max;
+        if (!a.search_term.empty() && x < 540) {
+            std::string label = "search: " + a.search_term;
+            int tw = 0; TTF_SizeUTF8(a.f_mono, label.c_str(), &tw, nullptr);
+            int cw2 = std::min(tw + 16, 120);
+            rfill(r, T.tertiary_c, x, y, cw2, h, h / 2);
+            draw_text(r, a.f_mono, label, x + 8, y + 4, T.on_tertiary_c, nullptr, cw2 - 16);
+            x += cw2 + gap;
+        }
+        {
+            std::string label = a.hide_downloaded ? "Hide [OK]" : "Hide [ ]";
+            int tw = 0; TTF_SizeUTF8(a.f_mono, label.c_str(), &tw, nullptr);
+            int cw2 = tw + 16;
+            rfill(r, T.s_cont, x, y, cw2, h, h / 2);
+            rbox(r, T.outline_var, x, y, cw2, h, h / 2);
+            draw_text(r, a.f_mono, label, x + 8, y + 4, T.on_surface, nullptr, cw2 - 16);
+        }
+        long pages = std::max(1L, (long)((a.roms.size() + ROWS_VISIBLE - 1) / ROWS_VISIBLE));
+        long page = std::min((long)(a.rom_sel / ROWS_VISIBLE), pages - 1) + 1;
+        char pg[32]; snprintf(pg, sizeof pg, "L/R · Pg %ld/%ld", page, pages);
+        int pw = 0; TTF_SizeUTF8(a.f_mono, pg, &pw, nullptr);
+        draw_text(r, a.f_mono, pg, a.W - 12 - pw, y + 4, T.on_surface_var);
+    };
+
+    auto draw_footer = [&](SDL_Renderer* r, const char* hints) {
+        fill(r, T.outline_var, 0, a.H - 24, a.W, 1);
+        draw_text(r, a.f_mono, hints, 12, a.H - 19, T.on_surface_var);
+        const char* ver = "v0.1.0 · dArkOS";
+        int vw = 0; TTF_SizeUTF8(a.f_mono, ver, &vw, nullptr);
+        draw_text(r, a.f_mono, ver, a.W - 12 - vw, a.H - 19, T.on_surface_var);
+    };
+
+    // Bottom-center snackbar for transient status messages.
+    auto draw_toast = [&](SDL_Renderer* r) {
+        if (a.status_line.empty() || SDL_GetTicks() >= a.toast_until) return;
+        int tw = 0; TTF_SizeUTF8(a.f_mono, a.status_line.c_str(), &tw, nullptr);
+        int pw = std::min(tw + 24, a.W - 24), ph = 26;
+        int px = (a.W - pw) / 2, py = a.H - 24 - ph - 8;
+        rfill(r, T.inv_surface, px, py, pw, ph, ph / 2);
+        draw_text_center(r, a.f_mono, a.status_line, a.W / 2, py + 6, T.inv_on_surface);
+    };
+
+    // ---- on-screen keyboard -------------------------------------------------
+    auto osk_keyrect = [&](int rr, int cc, int* kx, int* ky, int* kw, int* kh) {
+        const int x0 = 13, y0 = 96, kwid = 56, khgt = 50, gap = 6;
+        *kh = khgt;
+        if (rr < 4) { *kw = kwid; *kx = x0 + cc * (kwid + gap); *ky = y0 + rr * (khgt + gap); }
+        else        { *kw = a.W - 2 * x0; *kx = x0; *ky = y0 + 4 * (khgt + gap); }
+    };
+
+    auto draw_osk = [&](SDL_Renderer* r) {
+        fill(r, T.bg, 0, 0, a.W, a.H);
+        draw_text(r, a.f_brand, "Edit " + a.kb_field, 12, 10, T.on_surface);
+        rfill(r, T.s_low, 12, 34, a.W - 24, 34, 6);
+        rbox(r, T.outline_var, 12, 34, a.W - 24, 34, 6);
+        std::string shown = a.kb_value;
+        if (shown.size() > 44) shown = "..." + shown.substr(shown.size() - 44);
+        draw_text(r, a.f_mono, shown, 22, 44, T.on_surface, nullptr, a.W - 44);
+        for (int rr = 0; rr < 5; rr++) {
+            int rowlen = rr < 4 ? 10 : 1;
+            for (int cc = 0; cc < rowlen; cc++) {
+                int kx, ky, kw, kh;
+                osk_keyrect(rr, cc, &kx, &ky, &kw, &kh);
+                bool sel = (rr == kb_y && cc == kb_x);
+                rfill(r, sel ? T.primary_c : (rr == kb_y ? T.s_high : T.s_cont), kx, ky, kw, kh, 8);
+                rbox(r, sel ? T.on_surface : T.outline_var, kx, ky, kw, kh, 8);
+                std::string s(1, OSK_ROWS[rr][cc]);
+                if (s == " ") s = "space";
+                draw_text_center(r, a.f_row, s, kx + kw / 2, ky + (kh - 19) / 2,
+                                 sel ? T.on_primary_c : T.on_surface);
+            }
+        }
+        draw_text(r, a.f_mono, "A: type   X: backspace   B: done", 13, 384, T.on_surface_var);
     };
 
     auto handle_kb = [&](InputEdge& e) {
-        // keyboard layout has 3 rows; row 2 is shorter
-        auto rowlen = [&](int rr) -> int { return rr == 0 ? 26 : (rr == 1 ? 10 : 8); };
+        auto rowlen = [&](int rr) -> int { return rr < 4 ? 10 : 1; };
         if (e.dpad_left)  { kb_x--; if (kb_x < 0) kb_x = rowlen(kb_y) - 1; }
         if (e.dpad_right) { kb_x = (kb_x + 1) % rowlen(kb_y); }
-        if (e.dpad_up)    { kb_y = (kb_y + 2) % 3; kb_x = std::min(kb_x, rowlen(kb_y) - 1); }
-        if (e.dpad_down)  { kb_y = (kb_y + 1) % 3; kb_x = std::min(kb_x, rowlen(kb_y) - 1); }
-        // action row at bottom (drawn at ky): treat as row 3 when kb_y==3? simpler: keys below
-        if (e.dpad_down && kb_y == 2 && e.dpad_down) { /* wrap */ }
-        if (e.a) {
-            // if selection is beyond row2 we can't easily reach actions; use dedicated keys:
-            // pressing dpad_down from row 2 wraps to row 0; actions handled by X (space), Y (del), Start (done)
-        }
-        if (e.x) { a.kb_value += ' '; }
-        if (e.y) { if (!a.kb_value.empty()) a.kb_value.pop_back(); }
-        if (e.b || e.start) {
-            // commit
-            if (a.kb_field == "server") a.cfg.server = a.kb_value;
-            else if (a.kb_field == "username") a.cfg.username = a.kb_value;
-            else if (a.kb_field == "password") a.cfg.password = a.kb_value;
-            else if (a.kb_field == "token") a.cfg.token = a.kb_value;
-            a.api.server = a.cfg.server;
-            a.api.token = a.cfg.token;
-            a.api.username = a.cfg.username;
-            a.api.password = a.cfg.password;
-            a.api.invalidate_auth();   // re-login with the new credentials
-            a.cfg.save();
-            a.screen = a.prev_screen == Screen::Keyboard ? Screen::Settings : a.prev_screen;
-            a.refresh_platforms();
-        }
-        // typing letters: controller A types the selected char
-        if (e.a) {
-            const char* rstr = KB_ROWS[kb_y];
+        if (e.dpad_up)    { kb_y = (kb_y + 4) % 5; kb_x = std::min(kb_x, rowlen(kb_y) - 1); }
+        if (e.dpad_down)  { kb_y = (kb_y + 1) % 5; kb_x = std::min(kb_x, rowlen(kb_y) - 1); }
+        if (e.a) {   // type the selected character
+            const char* rstr = OSK_ROWS[kb_y];
             if (kb_x < (int)strlen(rstr)) a.kb_value += rstr[kb_x];
+        }
+        if (e.x) { if (!a.kb_value.empty()) a.kb_value.pop_back(); }
+        if (e.b || e.start) {
+            if (a.kb_field == "search") {
+                a.search_term = a.kb_value;
+                a.apply_filter();
+                a.screen = Screen::Roms;
+            } else {
+                if (a.kb_field == "server") a.cfg.server = a.kb_value;
+                else if (a.kb_field == "username") a.cfg.username = a.kb_value;
+                else if (a.kb_field == "password") a.cfg.password = a.kb_value;
+                else if (a.kb_field == "token") a.cfg.token = a.kb_value;
+                a.api.server = a.cfg.server;
+                a.api.token = a.cfg.token;
+                a.api.username = a.cfg.username;
+                a.api.password = a.cfg.password;
+                a.api.invalidate_auth();   // re-login with the new credentials
+                a.cfg.save();
+                a.screen = a.prev_screen == Screen::Keyboard ? Screen::Settings : a.prev_screen;
+            }
         }
     };
 
@@ -1591,16 +1807,17 @@ int main(int argc, char** argv) {
         first = false;
 
         // global: select cancels the download; start quits (except while typing)
-        if (e.select) a.cancel_download();
+        bool sel_on_active = false;
+        if (e.select) { sel_on_active = (a.dl.phase == 1); a.cancel_download(); }
         if (e.start && a.screen != Screen::Keyboard) running = false;
 
         switch (a.screen) {
         case Screen::Platforms: {
-            if (e.dpad_up) move_sel(0, -1, PLAT_COLS);
-            if (e.dpad_down) move_sel(0, 1, PLAT_COLS);
-            if (e.dpad_left) move_sel(-1, 0, PLAT_COLS);
-            if (e.dpad_right) move_sel(1, 0, PLAT_COLS);
-            if (e.a && !a.platforms.empty()) { a.screen = Screen::Roms; a.refresh_roms(); }
+            if (e.dpad_up) move_sel(0, -1);
+            if (e.dpad_down) move_sel(0, 1);
+            if (e.dpad_left) move_sel(-1, 0);
+            if (e.dpad_right) move_sel(1, 0);
+            if ((e.a || e.b) && !a.platforms.empty()) { a.screen = Screen::Roms; a.refresh_roms(); }
             if (e.x) a.refresh_platforms();
             if (e.y) { a.prev_screen = Screen::Platforms; a.screen = Screen::Settings; }
             break;
@@ -1613,8 +1830,12 @@ int main(int argc, char** argv) {
             if (!a.roms.empty()) {
                 if (e.dpad_up)     a.rom_sel = std::max(0, a.rom_sel - 1);
                 if (e.dpad_down)   a.rom_sel = std::min((int)a.roms.size() - 1, a.rom_sel + 1);
-                if (e.dpad_left || e.l)   a.rom_sel = std::max(0, a.rom_sel - 10);
-                if (e.dpad_right || e.rr) a.rom_sel = std::min((int)a.roms.size() - 1, a.rom_sel + 10);
+                // left/right walk the platform rail (chip strip)
+                if (e.dpad_left && a.plat_sel > 0) { a.plat_sel--; a.refresh_roms(); }
+                if (e.dpad_right && a.plat_sel + 1 < (int)a.platforms.size()) { a.plat_sel++; a.refresh_roms(); }
+                // shoulders page the list
+                if (e.l)  a.rom_sel = std::max(0, a.rom_sel - ROWS_VISIBLE);
+                if (e.rr) a.rom_sel = std::min((int)a.roms.size() - 1, a.rom_sel + ROWS_VISIBLE);
                 if (e.x) { a.hide_downloaded = !a.hide_downloaded; a.apply_filter(); }
                 if (e.y) { // search
                     a.kb_field = "search"; a.kb_value = a.search_term;
@@ -1624,7 +1845,12 @@ int main(int argc, char** argv) {
                 }
                 if (e.a) {
                     const Rom& r = a.roms[a.rom_sel];
-                    if (!a.is_downloaded(r)) a.start_download(r);
+                    if (a.is_downloaded(r)) {
+                        a.status_line = "Already on device";
+                        a.toast_until = SDL_GetTicks() + 1800;
+                    } else {
+                        a.start_download(r);
+                    }
                 }
                 // preload cover for the selected rom (+2 ahead); deduped
                 std::vector<Rom> need;
@@ -1634,15 +1860,28 @@ int main(int argc, char** argv) {
                 }
                 a.preload_covers(need);
             }
-            if (e.b) { a.screen = Screen::Platforms; a.search_term.clear(); a.load_cancel = true; }
+            // SELECT opens search only when it was not a download-cancel
+            if (e.select && !sel_on_active && !a.roms.empty()) {
+                a.kb_field = "search"; a.kb_value = a.search_term;
+                kb_x = kb_y = 0;
+                a.prev_screen = Screen::Roms;
+                a.screen = Screen::Keyboard;
+            }
+            // B keeps the search filter (it survives platform switches)
+            if (e.b) { a.screen = Screen::Platforms; a.load_cancel = true; }
             break;
         }
         case Screen::Settings: {
-            if (e.dpad_up) move_sel(0, -1, 1);
-            if (e.dpad_down) move_sel(0, 1, 1);
-            // left/right also flips the storage card row
+            if (e.dpad_up) move_sel(0, -1);
+            if (e.dpad_down) move_sel(0, 1);
+            // left/right toggles the storage card and theme rows
             if ((e.dpad_left || e.dpad_right) && a.settings_sel == 4) {
                 a.cfg.card = a.cfg.card == 1 ? 2 : 1; TRACE("settings: card -> %d\n", a.cfg.card);
+                a.cfg.save();
+            }
+            if ((e.dpad_left || e.dpad_right) && a.settings_sel == 5) {
+                a.cfg.theme = a.cfg.theme ? 0 : 1;
+                apply_theme(a.cfg.theme == 1);
                 a.cfg.save();
             }
             if (e.a) {
@@ -1652,11 +1891,41 @@ int main(int argc, char** argv) {
                     case 2: a.kb_field = "password"; a.kb_value = a.cfg.password; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 3: a.kb_field = "token"; a.kb_value = a.cfg.token; kb_x = kb_y = 0; a.prev_screen = Screen::Settings; a.screen = Screen::Keyboard; break;
                     case 4: a.cfg.card = a.cfg.card == 1 ? 2 : 1; a.cfg.save(); break;
-                    case 5: a.hide_downloaded = false; a.search_term.clear(); a.api.invalidate_auth(); a.refresh_platforms(); break;
-                    case 6: running = false; break;
+                    case 5: a.cfg.theme = a.cfg.theme ? 0 : 1; apply_theme(a.cfg.theme == 1); a.cfg.save(); break;
+                    case 6: { // save & reconnect
+                        a.cfg.save();
+                        a.api.server = a.cfg.server;
+                        a.api.token = a.cfg.token;
+                        a.api.username = a.cfg.username;
+                        a.api.password = a.cfg.password;
+                        a.api.invalidate_auth();
+                        a.status_line = "Saved - reconnecting...";
+                        a.toast_until = SDL_GetTicks() + 2500;
+                        a.refresh_platforms();
+                        if (a.screen != Screen::Error)
+                            a.screen = a.platforms.empty() ? Screen::Platforms : Screen::Roms;
+                        break;
+                    }
+                    case 7: { // test connection
+                        std::vector<Platform> tp; std::string terr;
+                        if (a.api.fetch_platforms(tp, terr) && !tp.empty()) {
+                            a.status_line = "Server OK (" + std::to_string(tp.size()) + " platforms)";
+                        } else {
+                            a.status_line = "Test failed: " + (terr.empty() ? std::string("no response") : terr);
+                        }
+                        a.toast_until = SDL_GetTicks() + 3500;
+                        break;
+                    }
                 }
             }
-            if (e.b) { a.cfg.save(); a.screen = Screen::Platforms; }
+            if (e.b) {
+                a.cfg.save();
+                // never trap on Settings: an OSK round-trip leaves prev_screen
+                // pointing back here, so fall through to the library instead.
+                a.screen = (a.prev_screen == Screen::Platforms || a.prev_screen == Screen::Roms)
+                               ? a.prev_screen
+                               : (a.platforms.empty() ? Screen::Platforms : Screen::Roms);
+            }
             break;
         }
         case Screen::Keyboard: {
@@ -1664,7 +1933,7 @@ int main(int argc, char** argv) {
             break;
         }
         case Screen::Error: {
-            if (e.a || e.b) { a.screen = a.platforms.empty() ? Screen::Platforms : Screen::Settings; a.error_msg.clear(); }
+            if (e.a || e.b) { a.screen = a.platforms.empty() ? Screen::Platforms : Screen::Roms; a.error_msg.clear(); }
             break;
         }
         }
@@ -1681,279 +1950,346 @@ int main(int argc, char** argv) {
         }
 
         // ---- draw ----
-        fill(a.ren, C_BG, 0, 0, a.W, a.H);
+        fill(a.ren, T.bg, 0, 0, a.W, a.H);
         switch (a.screen) {
         case Screen::Platforms: {
-            // header bar
-            fill(a.ren, C_HDR, 0, 0, a.W, 42);
-            fill(a.ren, C_HI, 0, 42, a.W, 2);
-            draw_text(a.ren, a.f_title, "RomM", 14, 6, C_TEXT);
-            draw_text(a.ren, a.f_small, "card: SD" + std::to_string(a.cfg.card), a.W - 150, 13, C_DIM);
-            int y0 = 52;
-            const int cw = (a.W - 24) / PLAT_COLS;
-            // tile height sized so exactly 4 whole rows fit above the 26px
-            // footer (with a fixed ch=112 the 4th row was always cut in half)
-            const int ch = std::max(60, (a.H - 26 - y0 - 18) / 4);
-            const int pitch = ch + 6;
-            // scroll the grid so the selected tile is always fully visible
-            const int vis_rows = std::max(1, (a.H - 26 - y0 + 6) / pitch);
+            draw_header_compact(a.ren, "Platforms");
+            const int y0 = 42, cw = (a.W - 24) / PLAT_COLS, ch = 76, pitch = 82;
+            const int vis_rows = 5;
             const int total_rows = (int)((a.platforms.size() + PLAT_COLS - 1) / PLAT_COLS);
+            // scroll the grid so the selected tile is always fully visible
             const int first_row = std::max(0, std::min(a.plat_sel / PLAT_COLS - vis_rows + 1,
                                                        std::max(0, total_rows - vis_rows)));
             for (size_t i = 0; i < a.platforms.size(); i++) {
                 int col = i % PLAT_COLS, row = (int)i / PLAT_COLS - first_row;
                 if (row < 0) continue;
                 if (row >= vis_rows) break;
-                int x = 12 + col * cw + 4, y = y0 + row * pitch;
                 bool sel = ((int)i == a.plat_sel);
-                fill(a.ren, sel ? C_PANEL2 : C_PANEL, x, y, cw - 8, ch);
-                if (sel) { box(a.ren, C_HI, x, y, cw - 8, ch); box(a.ren, C_HI, x + 1, y + 1, cw - 10, ch - 2); }
+                int x = 12 + col * cw + 3, y = y0 + row * pitch, tw = cw - 6;
+                rfill(a.ren, sel ? T.s_high : T.s_low, x, y, tw, ch, 8);
+                rbox(a.ren, sel ? T.primary : T.outline_var, x, y, tw, ch, 8);
+                if (sel) rbox(a.ren, T.primary, x + 1, y + 1, tw - 2, ch - 2, 7);
                 const Platform& p = a.platforms[i];
                 // platform logo graphic, fitted into the tile
                 SDL_Surface* logo = a.get_logo(!p.fs_slug.empty() ? p.fs_slug : p.slug);
-                if (logo) {
-                    int bw = cw - 32, bh = ch - 46;
-                    int lw = logo->w, lh = logo->h;
-                    if (lw > 0 && lh > 0) {
-                        int s = std::min(bw * 256 / lw, bh * 256 / lh);   // scaled by 256
-                        int dw = lw * s / 256, dh = lh * s / 256;
-                        SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, logo);
-                        SDL_Rect dst{x + (cw - 8 - dw) / 2, y + 6 + (bh - dh) / 2, dw, dh};
-                        SDL_RenderCopy(a.ren, t, nullptr, &dst);
-                        SDL_DestroyTexture(t);
-                    }
+                if (logo && logo->w > 0 && logo->h > 0) {
+                    int bw = cw - 22, bh = ch - 34;
+                    int s = std::min(bw * 256 / logo->w, bh * 256 / logo->h);   // scaled by 256
+                    int dw = logo->w * s / 256, dh = logo->h * s / 256;
+                    SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, logo);
+                    SDL_Rect dst{x + (tw - dw) / 2, y + 6 + (bh - dh) / 2, dw, dh};
+                    SDL_RenderCopy(a.ren, t, nullptr, &dst);
+                    SDL_DestroyTexture(t);
                 } else {
-                    // fallback: initials block
+                    // fallback: initials
                     std::string ini;
                     for (char c : p.name) if (isalpha((unsigned char)c)) ini += (char)toupper((unsigned char)c);
                     if (ini.size() > 2) ini = ini.substr(0, 2);
                     if (ini.empty()) ini = "??";
-                    int bx = x + (cw - 8) / 2 - 26, by = y + 8;
-                    fill(a.ren, sel ? C_HI : C_PANEL2, bx, by, 52, 52);
-                    draw_text(a.ren, a.f_title, ini, bx + 8, by + 9, C_TEXT);
+                    draw_text_center(a.ren, a.f_row, ini, x + tw / 2, y + 19, sel ? T.primary : T.on_surface);
                 }
                 // name (clipped) + rom count
-                draw_text(a.ren, a.f_small, p.name, x + 6, y + ch - 34, sel ? C_TEXT : C_DIM, nullptr, cw - 20);
+                draw_text(a.ren, a.f_mono, p.name, x + 6, y + ch - 26, sel ? T.on_surface : T.on_surface_var, nullptr, tw - 18);
                 char cnt[32]; snprintf(cnt, sizeof cnt, "%ld roms", p.rom_count);
-                draw_text(a.ren, a.f_small, cnt, x + 6, y + ch - 17, sel ? C_OK : C_WARN);
+                draw_text(a.ren, a.f_mono, cnt, x + 6, y + ch - 13, sel ? T.primary : T.on_surface_var);
             }
             if (a.platforms.empty())
-                draw_text_center(a.ren, a.f_body, a.status_line.empty() ? "No platforms" : a.status_line, a.W / 2, a.H / 2, C_DIM);
-            fill(a.ren, C_HDR, 0, a.H - 26, a.W, 26);
-            draw_text(a.ren, a.f_small, "A: open   X: refresh   Y: settings   Start: quit", 14, a.H - 21, C_DIM);
+                draw_text_center(a.ren, a.f_body, a.status_line.empty() ? "No platforms" : a.status_line, a.W / 2, a.H / 2, T.on_surface_var);
+            draw_footer(a.ren, "A=Open  B=Library  X=Refresh  Y=Settings");
             break;
         }
         case Screen::Roms: {
-            const Platform& p = a.platforms[a.plat_sel];
-            // header: the platform logo graphic replaces the name text,
-            // same max size (252x72) it had in the side detail panel.
-            const int HH = 80;
-            fill(a.ren, C_HDR, 0, 0, a.W, HH);
-            fill(a.ren, C_HI, 0, HH, a.W, 2);
-            SDL_Surface* hlogo = a.get_logo(!p.fs_slug.empty() ? p.fs_slug : p.slug);
-            if (hlogo && hlogo->w > 0 && hlogo->h > 0) {
-                const int LW = 252, LH = 72;
-                float ls = std::min((float)LW / hlogo->w, (float)LH / hlogo->h);
-                int ldw = (int)(hlogo->w * ls), ldh = (int)(hlogo->h * ls);
-                SDL_Texture* lt = SDL_CreateTextureFromSurface(a.ren, hlogo);
-                if (lt) {
-                    SDL_Rect lr{14, (HH - ldh) / 2, ldw, ldh};
-                    SDL_RenderCopy(a.ren, lt, nullptr, &lr);
-                    SDL_DestroyTexture(lt);
-                }
-            } else {
-                draw_text(a.ren, a.f_title, p.name, 14, (HH - 30) / 2, C_TEXT, nullptr, 380);
+            // ---- header: brand, breadcrumb, status pills, chip rail ----
+            fill(a.ren, T.bg, 0, 0, a.W, 60);
+            draw_brand(a.ren, 12, 8);
+            draw_text(a.ren, a.f_brand, "RomM", 38, 6, T.on_surface);
+            Platform empty_plat;
+            const Platform& p = a.plat_sel < (int)a.platforms.size() ? a.platforms[a.plat_sel] : empty_plat;
+            if (!p.name.empty())
+                draw_text(a.ren, a.f_mono, "/ " + p.name, 98, 10, T.on_surface_var, nullptr, 300);
+            {   // right-aligned pills: connection state, then storage badge
+                const int ph = 20, py = 8;
+                std::string sdl = sd_label();
+                int sw = 0; TTF_SizeUTF8(a.f_mono, sdl.c_str(), &sw, nullptr);
+                int spw = sw + 16, sx = a.W - 12 - spw;
+                rfill(a.ren, T.s_high, sx, py, spw, ph, ph / 2);
+                draw_text(a.ren, a.f_mono, sdl, sx + 8, py + 4, T.on_surface, nullptr, spw - 16);
+                bool on = a.api.online.load();
+                const char* st = on ? "Online" : "Offline";
+                int ow2 = 0; TTF_SizeUTF8(a.f_mono, st, &ow2, nullptr);
+                int opw = ow2 + 16, ox2 = sx - 6 - opw;
+                rfill(a.ren, on ? T.tertiary_c : T.error_c, ox2, py, opw, ph, ph / 2);
+                draw_text(a.ren, a.f_mono, st, ox2 + 8, py + 4, on ? T.on_tertiary_c : T.on_error_c, nullptr, opw - 16);
             }
-            char pg[64];
-            snprintf(pg, sizeof pg, "%d/%zu", a.rom_sel + 1, a.roms.size());
-            draw_text(a.ren, a.f_small, pg, a.W - 110, (HH - 17) / 2, C_DIM);
-            if (a.roms.empty()) {
-                bool ld = a.loading.load();
-                draw_text_center(a.ren, a.f_body,
-                                 ld ? ("Loading " + p.name + "...") : "No roms",
-                                 a.W / 2, a.H / 2, ld ? C_TEXT : C_DIM);
-            }
+            draw_rail(a.ren);
+            fill(a.ren, T.outline_var, 0, 59, a.W, 1);
 
-            const int top = HH + 4, bot = a.H - 30;
-            const int list_x = 8, list_w = 348;
-            const int panel_x = list_x + list_w + 8, panel_w = a.W - panel_x - 8;
-            fill(a.ren, C_HDR, 0, bot, a.W, 30);
-
+            // loading state
             if (a.loading.load() && a.roms.empty()) {
-                fill(a.ren, C_BG, 0, top, a.W, bot - top);
-                draw_text_center(a.ren, a.f_body, "Loading " + p.name + "...", a.W / 2, a.H / 2 - 44, C_TEXT);
+                draw_text_center(a.ren, a.f_body, "Loading " + p.name + "...", a.W / 2, a.H / 2 - 44, T.on_surface);
                 long cur = a.api.prog_cur.load(), tot = a.api.prog_tot.load();
                 if (tot > 0) {
                     char pr[96]; snprintf(pr, sizeof pr, "%ld / %ld", cur, tot);
-                    draw_text_center(a.ren, a.f_small, pr, a.W / 2, a.H / 2 - 10, C_WARN);
-                    draw_progress(a.ren, a.W / 2 - 120, a.H / 2 + 14, 240, 14,
-                                  (float)cur / (float)tot, C_HI);
+                    draw_text_center(a.ren, a.f_mono, pr, a.W / 2, a.H / 2 - 10, T.on_surface_var);
+                    int tx = a.W / 2 - 120, ty = a.H / 2 + 14;
+                    rfill(a.ren, T.s_lowest, tx, ty, 240, 14, 7);
+                    rbox(a.ren, T.secondary, tx, ty, 240, 14, 7);
+                    float frac = (float)cur / (float)tot;
+                    if (frac > 0) rfill(a.ren, T.primary, tx + 2, ty + 2, (int)(236 * frac), 10, 5);
                 }
-                draw_text_center(a.ren, a.f_small, "B: back", a.W / 2, a.H / 2 + 44, C_DIM);
+                draw_text_center(a.ren, a.f_mono, "B: back", a.W / 2, a.H / 2 + 44, T.on_surface_var);
                 break;
             }
-
             if (a.roms.empty()) {
                 draw_text_center(a.ren, a.f_body,
                                  a.status_line.empty() ? "No roms" : a.status_line,
-                                 a.W / 2, a.H / 2, C_DIM);
-                draw_text(a.ren, a.f_small, "X: hide owned  Y: search  B: back", 12, a.H - 24, C_WARN);
+                                 a.W / 2, a.H / 2, T.on_surface_var);
+                draw_footer(a.ren, "A=Download  X=Hide owned  SELECT=Search  B=Platforms");
                 break;
             }
 
-            // ---- left: scrollable rom-name list --------------------------
-            const int vis = (bot - top) / LIST_ROW_H;
-            int first = a.rom_sel;
-            if (first >= vis) first -= vis / 2;
-            first = std::max(0, std::min(first, (int)a.roms.size() - vis));
-            for (int i = 0; i < vis; i++) {
+            // ---- left: rom list (250px column, 8 rows) -------------------
+            const int LX = 12, LW = 250, LY = 64;
+            int first = std::max(0, std::min(a.rom_sel - 3, (int)a.roms.size() - ROWS_VISIBLE));
+            for (int i = 0; i < ROWS_VISIBLE; i++) {
                 long idx = first + i;
                 if (idx >= (long)a.roms.size()) break;
-                const Rom& r = a.roms[idx];
-                int y = top + i * LIST_ROW_H;
+                const Rom& rr = a.roms[idx];
+                int y = LY + i * ROW_PITCH;
                 bool sel = ((int)idx == a.rom_sel);
+                rfill(a.ren, sel ? T.s_high : T.s_low, LX, y, LW, ROW_H, 8);
                 if (sel) {
-                    fill(a.ren, C_PANEL2, list_x, y, list_w, LIST_ROW_H - 2);
-                    box(a.ren, C_HI, list_x, y, list_w, LIST_ROW_H - 2);
-                } else if (i % 2) {
-                    fill(a.ren, C_PANEL, list_x, y, list_w, LIST_ROW_H - 2);
+                    rbox(a.ren, T.primary, LX, y, LW, ROW_H, 8);
+                    rbox(a.ren, T.primary, LX + 1, y + 1, LW - 2, ROW_H - 2, 7);
                 }
-                draw_text(a.ren, a.f_small, r.name, list_x + 8, y + 3,
-                          sel ? C_TEXT : C_DIM, nullptr, list_w - 58);
-                if (a.is_downloaded(r))
-                    draw_text(a.ren, a.f_small, "OK", list_x + list_w - 40, y + 3, C_OK);
+                draw_text(a.ren, a.f_row, rr.name, LX + 10, y + 4, sel ? T.on_surface : T.on_surface_var, nullptr, 176);
+                std::string reg = region_of(rr.name);
+                std::string sub = human_size(rr.size);
+                if (!reg.empty()) sub = reg + " · " + sub;
+                draw_text(a.ren, a.f_mono, sub, LX + 10, y + 24, T.on_surface_var, nullptr, 150);
+                if (a.is_downloaded(rr)) {
+                    rfill(a.ren, T.tertiary_c, LX + LW - 46, y + 13, 32, 14, 7);
+                    draw_text_center(a.ren, a.f_mono, "OK", LX + LW - 30, y + 15, T.on_tertiary_c);
+                } else {
+                    rfill(a.ren, T.secondary_c, LX + LW - 46, y + 13, 32, 14, 7);
+                    draw_text_center(a.ren, a.f_mono, "ZIP", LX + LW - 30, y + 15, T.on_secondary_c);
+                }
+                draw_text(a.ren, a.f_mono, ">", LX + LW - 13, y + 12, sel ? T.primary : T.on_surface_var);
             }
 
-            // ---- right: detail panel (cover, name, description) -----------
+            // ---- right: inspector card -----------------------------------
+            const int CX = 274, CY = 62, CDW = 354, CHT = 378;
+            rfill(a.ren, T.s_low, CX, CY, CDW, CHT, 8);
+            rbox(a.ren, T.outline_var, CX, CY, CDW, CHT, 8);
             const Rom& r = a.roms[a.rom_sel];
-            fill(a.ren, C_PANEL, panel_x, top, panel_w, bot - top);
-            int cx = panel_x + 8, cy = top + 8, cwid = panel_w - 16, chei = 164;
-            SDL_Surface* cov = a.get_cover(r.id);
-            if (cov) {
-                SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, cov);
-                int tw, th;
-                SDL_QueryTexture(t, nullptr, nullptr, &tw, nullptr);
-                SDL_QueryTexture(t, nullptr, nullptr, nullptr, &th);
-                float s = std::min((float)cwid / tw, (float)chei / th);
-                int dw = (int)(tw * s), dh = (int)(th * s);
-                SDL_Rect cr{cx + (cwid - dw) / 2, cy + (chei - dh) / 2, dw, dh};
-                SDL_RenderCopy(a.ren, t, nullptr, &cr);
-                SDL_DestroyTexture(t);
-            } else {
-                fill(a.ren, C_BG, cx, cy, cwid, chei);
-                box(a.ren, C_DIM, cx, cy, cwid, chei);
-                draw_text_center(a.ren, a.f_small, "no cover", cx + cwid / 2, cy + chei / 2, C_DIM);
+            // cover, 120x160 fitted
+            {
+                SDL_Surface* cov = a.get_cover(r.id);
+                bool have = cov && cov->w > 0 && cov->h > 0;
+                if (have) {
+                    SDL_Texture* t = SDL_CreateTextureFromSurface(a.ren, cov);
+                    int tw, th;
+                    SDL_QueryTexture(t, nullptr, nullptr, &tw, &th);
+                    float s = std::min(120.f / tw, 160.f / th);
+                    int dw = (int)(tw * s), dh = (int)(th * s);
+                    SDL_Rect cr{CX + 12 + (120 - dw) / 2, CY + 12 + (160 - dh) / 2, dw, dh};
+                    SDL_RenderCopy(a.ren, t, nullptr, &cr);
+                    SDL_DestroyTexture(t);
+                } else {
+                    rfill(a.ren, T.s_cont, CX + 12, CY + 12, 120, 160, 4);
+                    draw_text_center(a.ren, a.f_mono, "NO COVER", CX + 72, CY + 84, T.on_surface_var);
+                }
+                rbox(a.ren, T.outline_var, CX + 12, CY + 12, 120, 160, 4);
             }
-            int ty = cy + chei + 6;
-            auto nm_lines = wrap_text(r.name, 22);
-            for (size_t i = 0; i < nm_lines.size() && i < 2 && ty < bot - 90; i++) {
-                draw_text(a.ren, a.f_body, nm_lines[i], cx, ty, C_TEXT, nullptr, cwid);
-                ty += 25;
+            const int rx = CX + 144, rw = 198;   // 418..616
+            // chip row: platform · region · genre
+            {
+                std::string chips;
+                if (!p.name.empty()) chips = p.name;
+                std::string reg = region_of(r.name);
+                if (!reg.empty()) { if (!chips.empty()) chips += " · "; chips += reg; }
+                if (!r.genre.empty()) { if (!chips.empty()) chips += " · "; chips += r.genre; }
+                if (!chips.empty()) {
+                    int chw = 0; TTF_SizeUTF8(a.f_mono, chips.c_str(), &chw, nullptr);
+                    chw = std::min(chw + 16, rw);
+                    rfill(a.ren, T.s_cont, rx, CY + 12, chw, 16, 8);
+                    draw_text(a.ren, a.f_mono, chips, rx + 8, CY + 14, T.on_surface, nullptr, chw - 16);
+                }
             }
-            char meta[128];
-            snprintf(meta, sizeof meta, "%s%s", human_size(r.size).c_str(),
-                     a.is_downloaded(r) ? "   downloaded" : "");
-            draw_text(a.ren, a.f_small, meta, cx, ty,
-                      a.is_downloaded(r) ? C_OK : C_DIM, nullptr, cwid);
-            ty += 20;
-            std::string desc = r.summary.empty() ? std::string("No description available.") : r.summary;
-            for (const auto& ln : wrap_text(desc, 32)) {
-                if (ty > bot - 16) break;
-                draw_text(a.ren, a.f_small, ln, cx, ty, C_DIM, nullptr, cwid);
-                ty += 18;
+            // title, up to two lines
+            {
+                auto lines = wrap_px(a.f_h1, r.name, rw, 2);
+                int ty = CY + 34;   // 96
+                for (const auto& ln : lines) {
+                    draw_text(a.ren, a.f_h1, ln, rx, ty, T.on_surface, nullptr, rw);
+                    ty += 22;
+                }
+            }
+            // subtitle: developer · year · genre
+            {
+                std::string sub;
+                if (!r.developer.empty()) sub = r.developer;
+                std::string rd = fmt_releasedate(r.first_release_ms);
+                if (!rd.empty()) { if (!sub.empty()) sub += " · "; sub += rd.substr(0, 4); }
+                if (!r.genre.empty()) { if (!sub.empty()) sub += " · "; sub += r.genre; }
+                if (!sub.empty())
+                    draw_text(a.ren, a.f_body, sub, rx, CY + 82, T.on_surface_var, nullptr, rw);
+            }
+            // description, up to four lines
+            {
+                std::string desc = r.summary.empty() ? std::string("No description available.") : r.summary;
+                auto lines = wrap_px(a.f_body, desc, rw, 4);
+                int ty = CY + 102;   // 164
+                for (const auto& ln : lines) {
+                    draw_text(a.ren, a.f_body, ln, rx, ty, T.on_surface_var, nullptr, rw);
+                    ty += 16;
+                }
+            }
+            // technical details box
+            rbox(a.ren, T.outline_var, CX + 12, CY + 182, CDW - 24, 88, 6);
+            {
+                const int ix = CX + 22;   // 296
+                const char* tlbl[] = {"ROM FILE", "FILE SIZE", "TARGET FOLDER", "VERIFICATION"};
+                std::string tval[4] = {
+                    r.fs_name.empty() ? r.name : r.fs_name,
+                    human_size(r.size),
+                    a.dest_dir(r),
+                    "n/a"
+                };
+                for (int i = 0; i < 4; i++) {
+                    int ty = CY + 186 + i * 20;   // 248 + i*20
+                    draw_text(a.ren, a.f_lbl, tlbl[i], ix, ty, T.on_surface_var, nullptr, 100);
+                    draw_text(a.ren, a.f_mono, tval[i], ix + 104, ty + 1, T.on_surface, nullptr, 206);
+                }
+            }
+            // progress (only while this rom is downloading/extracting)
+            int ph = a.dl.phase.load();
+            bool dl_here = (ph == 1 || ph == 2) && a.dl.rom_id == r.id;
+            if (dl_here) {
+                float frac = a.dl.total > 0 ? (float)a.dl.done / (float)a.dl.total : 0.f;
+                rfill(a.ren, T.secondary_c, CX + 12, CY + 286, CDW - 24, 32, 6);
+                rbox(a.ren, T.secondary, CX + 12, CY + 286, CDW - 24, 32, 6);
+                std::string ptxt = ph == 1 ? "Downloading to " + a.dl.dest_path + "..." : std::string("Extracting...");
+                char pct[16]; snprintf(pct, sizeof pct, "%d%%", (int)(frac * 100));
+                int pw3 = 0; TTF_SizeUTF8(a.f_mono, pct, &pw3, nullptr);
+                draw_text(a.ren, a.f_mono, ptxt, CX + 24, CY + 290, T.on_secondary_c, nullptr, CDW - 48 - pw3 - 8);
+                draw_text(a.ren, a.f_mono, pct, CX + CDW - 24 - pw3, CY + 290, T.on_secondary_c);
+                int tx = CX + 24, tw2 = CDW - 48;
+                rfill(a.ren, T.s_lowest, tx, CY + 308, tw2, 6, 3);
+                rbox(a.ren, T.secondary, tx, CY + 308, tw2, 6, 3);
+                if (frac > 0) rfill(a.ren, T.primary, tx + 1, CY + 309, (int)((tw2 - 2) * frac), 4, 2);
+            }
+            // action buttons
+            {
+                bool owned = a.is_downloaded(r);
+                int byy = dl_here ? 396 : 352;
+                rfill(a.ren, owned ? T.tertiary_c : T.primary, CX + 12, byy, 170, 32, 8);
+                draw_dl_icon(a.ren, owned ? T.on_tertiary_c : T.on_primary, CX + 30, byy + 10);
+                draw_text(a.ren, a.f_row, owned ? "Owned" : "Download ROM", CX + 48, byy + 7,
+                          owned ? T.on_tertiary_c : T.on_primary, nullptr, 120);
+                rfill(a.ren, T.s_cont, CX + 192, byy, 150, 32, 8);
+                rbox(a.ren, T.outline_var, CX + 192, byy, 150, 32, 8);
+                draw_text_center(a.ren, a.f_row, "Settings", CX + 192 + 75, byy + 7, T.on_surface);
             }
 
-            draw_text(a.ren, a.f_small,
-                      a.search_term.empty()
-                          ? "A: download  X: hide owned  Y: search  B: back"
-                          : ("search: " + a.search_term + "   B: back"),
-                      12, a.H - 24, C_WARN, nullptr, a.W - 24);
-
-            // download overlay
-            if (a.dl.phase != 0 && a.dl.phase != 3) {
-                int ox = 60, oy = a.H / 2 - 60, ow = a.W - 120, oh = 120;
-                fill(a.ren, C_PANEL, ox, oy, ow, oh);
-                box(a.ren, C_HI, ox, oy, ow, oh);
-                draw_text(a.ren, a.f_body, a.dl.rom_name, ox + 16, oy + 12, C_TEXT, nullptr, ow - 32);
-                int ph = a.dl.phase.load();
-                if (ph == 1) {
+            // ---- download overlay (background downloads) / saved card ----
+            if (a.dl.phase == 3) {
+                const int ox = 120, oy = 390, ow = 400, oh = 44;
+                rfill(a.ren, T.s_cont, ox, oy, ow, oh, 8);
+                rbox(a.ren, T.tertiary, ox, oy, ow, oh, 8);
+                draw_text(a.ren, a.f_mono, "Saved: " + a.dl.dest_path, ox + 12, oy + 6, T.on_surface, nullptr, ow - 24);
+                draw_text(a.ren, a.f_mono, "A/B: dismiss", ox + 12, oy + 24, T.on_surface_var, nullptr, ow - 24);
+            } else if (a.dl.phase == 4 ||
+                       ((a.dl.phase == 1 || a.dl.phase == 2) && a.dl.rom_id != r.id)) {
+                const int ox = 90, oy = 150, ow = 460, oh = 150;
+                rfill(a.ren, T.s_cont, ox, oy, ow, oh, 8);
+                rbox(a.ren, T.outline_var, ox, oy, ow, oh, 8);
+                draw_text(a.ren, a.f_body, a.dl.rom_name, ox + 16, oy + 14, T.on_surface, nullptr, ow - 32);
+                if (a.dl.phase == 1) {
                     float frac = a.dl.total > 0 ? (float)a.dl.done / (float)a.dl.total : 0.f;
-                    char pct[64];
+                    char pct[96];
                     snprintf(pct, sizeof pct, "%s / %s  (%d%%)", human_size(a.dl.done).c_str(),
                              human_size(a.dl.total).c_str(), (int)(frac * 100));
-                    draw_progress(a.ren, ox + 16, oy + 48, ow - 32, 22, frac, C_HI);
-                    draw_text(a.ren, a.f_small, pct, ox + 16, oy + 78, C_TEXT);
-                    draw_text(a.ren, a.f_small, "SELECT: cancel", ox + 16, oy + 96, C_DIM);
-                } else if (ph == 2) {
-                    draw_text(a.ren, a.f_body, "Extracting...", ox + 16, oy + 56, C_TEXT);
-                } else if (ph == 4) {
-                    draw_text(a.ren, a.f_small, "Error: " + a.dl.error, ox + 16, oy + 56, C_ERR, nullptr, ow - 32);
-                    draw_text(a.ren, a.f_small, "A/B: dismiss", ox + 16, oy + 90, C_DIM);
-                    if (e.a || e.b) a.dl.phase = 0;
+                    draw_text(a.ren, a.f_mono, pct, ox + 16, oy + 44, T.on_surface_var, nullptr, ow - 32);
+                    rfill(a.ren, T.s_lowest, ox + 16, oy + 66, ow - 32, 8, 4);
+                    rbox(a.ren, T.secondary, ox + 16, oy + 66, ow - 32, 8, 4);
+                    if (frac > 0) rfill(a.ren, T.primary, ox + 17, oy + 67, (int)((ow - 34) * frac), 6, 3);
+                    draw_text(a.ren, a.f_mono, "Downloading to " + a.dl.dest_path, ox + 16, oy + 84, T.on_surface_var, nullptr, ow - 32);
+                    draw_text(a.ren, a.f_mono, "SELECT: cancel", ox + 16, oy + 118, T.on_surface_var);
+                } else if (a.dl.phase == 2) {
+                    draw_text(a.ren, a.f_body, "Extracting...", ox + 16, oy + 60, T.on_surface);
+                } else if (a.dl.phase == 4) {
+                    draw_text(a.ren, a.f_body, "Error: " + a.dl.error, ox + 16, oy + 50, T.error, nullptr, ow - 32);
+                    draw_text(a.ren, a.f_mono, "A/B: dismiss", ox + 16, oy + 118, T.on_surface_var);
                 }
-            } else if (a.dl.phase == 3) {
-                int ox = 60, oy = a.H / 2 - 40, ow = a.W - 120, oh = 80;
-                fill(a.ren, C_PANEL, ox, oy, ow, oh);
-                box(a.ren, C_OK, ox, oy, ow, oh);
-                draw_text(a.ren, a.f_body, a.dl.rom_name, ox + 16, oy + 14, C_OK, nullptr, ow - 32);
-                draw_text(a.ren, a.f_small, a.dl.dest_path, ox + 16, oy + 46, C_DIM, nullptr, ow - 32);
-                if (e.a || e.b) a.dl.phase = 0;
             }
+            draw_footer(a.ren, "A=Download  X=Hide owned  SELECT=Search  B=Platforms");
             break;
         }
         case Screen::Settings: {
-            draw_text(a.ren, a.f_title, "Settings", 16, 10, C_TEXT);
-            const char* labels[] = {"Server URL", "Username", "Password", "API token", "Roms storage", "Reconnect", "Exit"};
+            draw_header_compact(a.ren, "Settings");
+            const char* labels[8] = {
+                "Server URL", "Username", "Password (JWT Auth)", "API Token (Optional)",
+                "Target SD Card", "Theme", "Save & Reconnect", "Test Connection"
+            };
             std::string tok = a.cfg.token;
             if (tok.size() > 14) tok = tok.substr(0, 10) + "..." + tok.substr(tok.size() - 4);
-            bool user_auth = !a.cfg.username.empty() && !a.cfg.password.empty();
-            std::vector<std::string> values = {
-                a.cfg.server,
-                a.cfg.username.empty() ? "(empty = use API token)" : a.cfg.username,
-                a.cfg.password.empty() ? "(empty)" : std::string(a.cfg.password.size(), '*'),
-                tok.empty() ? "(empty)" : tok,
-                std::string(a.cfg.card == 1 ? "SD1  " + a.cfg.base1 : "SD2  " + a.cfg.base2),
-                std::string("reload platforms (auth: ") + (user_auth ? "user login" : (a.cfg.token.empty() ? "none" : "api token")) + ")",
-                "quit app"
+            std::string values[8] = {
+                a.cfg.server.empty() ? std::string("(not set)") : a.cfg.server,
+                a.cfg.username.empty() ? std::string("(empty = use API token)") : a.cfg.username,
+                a.cfg.password.empty() ? std::string("(empty)") : std::string(a.cfg.password.size(), '*'),
+                tok.empty() ? std::string("(empty)") : tok,
+                std::string("SD") + (a.cfg.card == 1 ? "1 " : "2 ") + (a.cfg.card == 1 ? a.cfg.base1 : a.cfg.base2),
+                a.cfg.theme == 1 ? "Light" : "Dark",
+                "apply and reload platforms",
+                "ping the RomM server"
             };
-            for (int i = 0; i < 7; i++) {
-                int y = 46 + i * 50;
+            for (int i = 0; i < 8; i++) {
+                int y = 46 + i * 48;
                 bool sel = i == a.settings_sel;
-                fill(a.ren, sel ? C_HI : C_PANEL, 16, y, a.W - 32, 46);
-                if (sel) box(a.ren, C_TEXT, 16, y, a.W - 32, 46);
-                draw_text(a.ren, a.f_body, labels[i], 28, y + 1, C_TEXT);
-                draw_text(a.ren, a.f_small, values[i], 28, y + 25, sel ? C_TEXT : C_DIM, nullptr, a.W - 60);
-                (void)labels;
+                const int rh = 42;
+                rfill(a.ren, sel ? T.s_high : T.s_low, 12, y, a.W - 24, rh, 8);
+                rbox(a.ren, sel ? T.primary : T.outline_var, 12, y, a.W - 24, rh, 8);
+                if (sel) rbox(a.ren, T.primary, 13, y + 1, a.W - 26, rh - 2, 7);
+                draw_text(a.ren, a.f_row, labels[i], 26, y + 5, T.on_surface, nullptr, 260);
+                draw_text(a.ren, a.f_mono, values[i], 26, y + 24, sel ? T.on_surface : T.on_surface_var, nullptr, a.W - 220);
+                if (i < 4) {
+                    const char* badge = "A · KEYBOARD";
+                    int bw = 0; TTF_SizeUTF8(a.f_lbl, badge, &bw, nullptr);
+                    bw += 16;
+                    int bx = a.W - 26 - bw;
+                    rfill(a.ren, T.s_cont, bx, y + 13, bw, 16, 8);
+                    rbox(a.ren, T.outline_var, bx, y + 13, bw, 16, 8);
+                    draw_text(a.ren, a.f_lbl, badge, bx + 8, y + 15, T.on_surface_var, nullptr, bw - 16);
+                }
             }
-            draw_text(a.ren, a.f_small, "A: select/apply   B: back", 16, a.H - 24, C_DIM);
+            draw_footer(a.ren, "B=Back  A=Edit/Toggle  L/R=Values");
             break;
         }
         case Screen::Keyboard: {
-            draw_kb(a.ren);
+            draw_osk(a.ren);
             break;
         }
         case Screen::Error: {
-            draw_text(a.ren, a.f_title, "Error", 16, 10, C_ERR);
-            // wrap error text roughly
-            std::vector<std::string> lines;
-            std::string line;
-            std::istringstream iss(a.error_msg);
-            while (std::getline(iss, line)) {
-                if (line.size() > 60) {
-                    for (size_t i = 0; i < line.size(); i += 58) lines.push_back(line.substr(i, 58));
-                } else lines.push_back(line);
+            fill(a.ren, T.bg, 0, 0, a.W, 36);
+            draw_brand(a.ren, 12, 4);
+            draw_text(a.ren, a.f_brand, "RomM", 40, 3, T.on_surface);
+            draw_text(a.ren, a.f_brand, "/ Error", 92, 3, T.error);
+            fill(a.ren, T.outline_var, 0, 35, a.W, 1);
+            std::string msg = a.error_msg.empty() ? std::string("Unknown error") : a.error_msg;
+            for (auto& ch : msg) if (ch == '\n') ch = ' ';
+            auto lines = wrap_px(a.f_body, msg, a.W - 48, 12);
+            int y = 56;
+            for (const auto& l : lines) {
+                if (y > a.H - 60) break;
+                draw_text(a.ren, a.f_body, l, 24, y, T.on_surface, nullptr, a.W - 48);
+                y += 18;
             }
-            int y = 60;
-            for (auto& l : lines) { draw_text(a.ren, a.f_small, l, 20, y, C_TEXT); y += 22; if (y > a.H - 60) break; }
-            draw_text(a.ren, a.f_small, "A/B: continue", 20, a.H - 30, C_DIM);
+            draw_footer(a.ren, "A/B: continue");
             break;
         }
         }
-        // (the Roms screen shows its own loading overlay, so status_line is
-        // not drawn there too — that was the doubled "Loading ..." text)
-        if (!a.status_line.empty() && a.screen != Screen::Platforms && a.screen != Screen::Roms) {
-            draw_text(a.ren, a.f_small, a.status_line, a.W / 2 - 80, a.H / 2 - 8, C_WARN);
-        }
+        draw_toast(a.ren);
         SDL_RenderPresent(a.ren);
 
         // headless quit-after-N-frames for testing cleanup path
@@ -1992,7 +2328,8 @@ int main(int argc, char** argv) {
     TRACE("cleanup: dl join\n");
     if (a.load_thread.joinable()) a.load_thread.join();
     TRACE("cleanup: load join\n");
-    TTF_CloseFont(a.f_title); TTF_CloseFont(a.f_body); TTF_CloseFont(a.f_small);
+    TTF_CloseFont(a.f_brand); TTF_CloseFont(a.f_h1); TTF_CloseFont(a.f_row);
+    TTF_CloseFont(a.f_lbl); TTF_CloseFont(a.f_body); TTF_CloseFont(a.f_mono);
     TRACE("cleanup: fonts\n");
     SDL_DestroyRenderer(a.ren);
     TRACE("cleanup: renderer\n");

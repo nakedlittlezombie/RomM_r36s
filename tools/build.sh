@@ -51,10 +51,8 @@ for f in gameinfo.xml cover.png screenshot.png thumb.png; do
     fi
 done
 
-# fonts from the reference app
-cp "reference code/ThemeGallery/fonts/Exo2-Regular.ttf" \
-   "reference code/ThemeGallery/fonts/Exo2-SemiBold.ttf" \
-   "reference code/ThemeGallery/fonts/OFL.txt" "$OUT/fonts/"
+# fonts (Space Grotesk / Commissioner / Space Mono, all OFL) from assets/fonts
+cp assets/fonts/*.ttf assets/fonts/OFL-*.txt "$OUT/fonts/"
 
 # bundle every runtime shared library we fetched into lib/ (ThemeGallery style)
 for d in sysroot/usr/lib/aarch64-linux-gnu sysroot/lib/aarch64-linux-gnu; do
